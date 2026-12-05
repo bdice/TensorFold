@@ -8,6 +8,8 @@ const media = @import("cuda_media.zig");
 pub const Limits = shared.media.Limits;
 pub const Vision = struct {
     pub const template_wraps = true;
+    pub const time_first = true;
+    pub const video = core.qwen_vl.video;
     a: std.mem.Allocator,
     io: std.Io,
     tower: ?*shared.Tower,
@@ -17,6 +19,7 @@ pub const Vision = struct {
     limits: Limits,
     marks: struct { open: u32, image: u32, close: u32 },
     mark_ids: [3]u32,
+    video_ids: ?[3]u32 = null,
     prep: cuda.Function,
     pool: cuda.Function,
     /// prep and pool through a stream's page table (TF_FLASHNEXT_KV_PAGES).
@@ -45,7 +48,8 @@ pub const Vision = struct {
         var module: ?cuda.Module = if (t == null) try cuda.Module.load(d, cuda.kernels.qwen_vision) else null;
         errdefer if (module) |*m| m.unload();
         const splice = try (if (t) |x| &x.mod else &module.?).function("tf_qv_splice");
-        self.* = .{ .a = a, .io = io, .tower = t, .processor = settings.processor, .module = module, .limits = limits, .marks = .{ .open = c.vision_start, .image = c.image_token, .close = c.vision_end }, .mark_ids = .{ c.vision_start, c.image_token, c.vision_end }, .prep = prep, .pool = pool, .prep_paged = prep_paged, .pool_paged = pool_paged, .encoder = .{ .ctx = self, .config = c, .driver = d, .stream = s, .splice = splice, .encode = encode } };
+        const vids: ?[3]u32 = if (c.video_token != null and limits.max_videos > 0 and limits.video_tokens > 0) .{ c.vision_start, c.video_token.?, c.vision_end } else null;
+        self.* = .{ .a = a, .io = io, .tower = t, .processor = settings.processor, .module = module, .limits = limits, .marks = .{ .open = c.vision_start, .image = c.image_token, .close = c.vision_end }, .mark_ids = .{ c.vision_start, c.image_token, c.vision_end }, .video_ids = vids, .prep = prep, .pool = pool, .prep_paged = prep_paged, .pool_paged = pool_paged, .encoder = .{ .ctx = self, .config = c, .driver = d, .stream = s, .splice = splice, .encode = encode } };
         return self;
     }
     fn encode(ptr: *anyopaque, pixels: []const f32, grids: []const shared.Grid, out: u64) anyerror!void {
@@ -68,6 +72,9 @@ pub const Vision = struct {
         const settings: shared.Settings = .{ .tower = v.encoder.config, .processor = v.processor };
         const p = try settings.prepare(v.io, a, bytes, max_tokens);
         return .{ .pixels = p.pixels, .gh = p.gh, .gw = p.gw, .tokens = p.tokens, .hash = p.hash };
+    }
+    pub fn prepareVideo(v: *const Vision, a: std.mem.Allocator, src: video.Source, max_tokens: u32, max_frames: u32) anyerror!video.Prepared {
+        return video.prepare(a, src, v.processor, max_tokens, max_frames);
     }
     pub fn state(v: *Vision, ids: []const u32, images: []const @import("lanes").stream.Image, from: usize) !media.State {
         return .{ .image = try shared.media.Media.init(v.a, v.encoder, ids, images, v.limits, from), .prep = v.prep, .pool = v.pool, .prep_paged = v.prep_paged, .pool_paged = v.pool_paged };

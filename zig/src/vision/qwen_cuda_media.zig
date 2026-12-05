@@ -3,9 +3,27 @@ const std = @import("std");
 const cuda = @import("cuda");
 const lanes = @import("lanes");
 const vision = @import("qwen_cuda.zig");
-pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4 };
+pub const Limits = struct {
+    image_tokens: u32 = 4096,
+    max_images: u32 = 4,
+    video_tokens: u32 = 0,
+    max_videos: u32 = 0,
+    max_frames: u32 = 0,
+
+    pub fn totalTokens(l: Limits) u32 {
+        return std.math.add(u32, l.image_tokens, if (l.max_videos > 0) l.video_tokens else 0) catch std.math.maxInt(u32);
+    }
+
+    pub fn maxRuns(l: Limits) usize {
+        if (l.max_videos == 0) return l.max_images;
+        const pairs_per_video: usize = (@as(usize, l.max_frames) + 1) / 2;
+        return @as(usize, l.max_images) + @as(usize, l.max_videos) * pairs_per_video;
+    }
+};
 pub fn checkLimits(l: Limits) !void {
     if (l.image_tokens == 0 or l.image_tokens > 4096 or l.max_images == 0 or l.max_images > 64)
+        return error.BadImageLimits;
+    if (l.max_videos > 16 or l.max_frames > 768)
         return error.BadImageLimits;
 }
 pub const Run = extern struct {
@@ -28,17 +46,20 @@ pub const Plan = struct {
     rows: usize,
     pub fn init(a: std.mem.Allocator, n: usize, runs: []const Run, limits: Limits) !Plan {
         try checkLimits(limits);
-        if (n == 0 or n > std.math.maxInt(i32) / 3 or runs.len == 0 or runs.len > limits.max_images)
+        const max_runs = limits.maxRuns();
+        const total_tokens = limits.totalTokens();
+        const single_tokens = @max(limits.image_tokens, if (limits.max_videos > 0) limits.video_tokens else 0);
+        if (n == 0 or n > std.math.maxInt(i32) / 3 or runs.len == 0 or runs.len > max_runs)
             return error.BadImageCount;
         var end: usize = 0;
         var rows: usize = 0;
         for (runs) |r| {
             if (r.gh == 0 or r.gw == 0 or r.gh > 4096 or r.gw > 4096 or r.gh % 2 != 0 or r.gw % 2 != 0 or
-                r.patches() > vision.max_patches or r.tokens() > limits.image_tokens) return error.BadImageGrid;
+                r.patches() > vision.max_patches or r.tokens() > single_tokens) return error.BadImageGrid;
             if (r.at == 0 or r.at <= end or r.at >= n or r.tokens() >= n - r.at) return error.BadImagePlaceholders;
             end = r.at + r.tokens();
             rows += r.tokens();
-            if (rows > limits.image_tokens) return error.BadImageGrid;
+            if (rows > total_tokens) return error.BadImageGrid;
         }
         const rr = try a.dupe(Run, runs);
         errdefer a.free(rr);
@@ -57,23 +78,28 @@ pub const Plan = struct {
 
 pub fn placeholders(a: std.mem.Allocator, c: vision.Config, ids: []const u32, images: []const lanes.stream.Image, l: Limits) !Plan {
     try checkLimits(l);
-    if (images.len == 0 or images.len > l.max_images) return error.BadImageCount;
-    var runs: [64]Run = undefined;
+    if (images.len == 0 or images.len > l.maxRuns()) return error.BadImageCount;
+    const runs = try a.alloc(Run, images.len);
+    defer a.free(runs);
     for (images, 0..) |im, i| runs[i] = .{ .at = im.at, .gh = im.gh, .gw = im.gw };
-    var p = try Plan.init(a, ids.len, runs[0..images.len], l);
+    var p = try Plan.init(a, ids.len, runs, l);
     errdefer p.deinit();
+    const allow_video = l.max_videos > 0 and c.video_token != null;
     var j: usize = 0;
     for (ids, 0..) |id, at| {
-        if (c.video_token) |video| if (id == video) return error.QwenVideoUnsupported;
+        if (c.video_token) |video| if (!allow_video and id == video) return error.QwenVideoUnsupported;
         if (j < p.runs.len and at == p.runs[j].at) {
             const r = p.runs[j];
             const im = images[j];
             if (im.tokens != r.tokens() or im.pixels.len != r.patches() * vision.patch_width) return error.BadImagePatches;
             if (ids[at - 1] != c.vision_start or ids[at + r.tokens()] != c.vision_end) return error.BadImagePlaceholders;
-            for (ids[at..][0..r.tokens()]) |x| if (x != c.image_token) return error.BadImagePlaceholders;
+            const kind = ids[at];
+            const valid_kind = kind == c.image_token or (allow_video and kind == c.video_token.?);
+            if (!valid_kind) return error.BadImagePlaceholders;
+            for (ids[at..][0..r.tokens()]) |x| if (x != kind) return error.BadImagePlaceholders;
             j += 1;
         }
-        if (id == c.image_token and p.src[at] < 0) return error.BadImagePlaceholders;
+        if ((id == c.image_token or (allow_video and id == c.video_token.?)) and p.src[at] < 0) return error.BadImagePlaceholders;
     }
     return p;
 }

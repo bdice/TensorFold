@@ -43,7 +43,8 @@ pub fn offer(v: anytype, open: ?api.VisionOpen) ?api.Vision {
         return out;
     }
     if (comptime @hasDecl(T, "prepareVideo")) if (x.video_ids) |*vm| {
-        out.video = .{ .prepare = Video(T).prepare, .video_token = vm[1], .group_open = x.marks.open, .group_close = x.marks.close, .markers = vm, .video_tokens = x.limits.video_tokens, .max_videos = x.limits.max_videos, .max_frames = x.limits.max_frames };
+        const time_first: ?u32 = if (comptime @hasDecl(T, "time_first")) vm[1] else null;
+        out.video = .{ .prepare = Video(T).prepare, .video_token = vm[1], .group_open = x.marks.open, .group_close = x.marks.close, .time_first = time_first, .markers = vm, .video_tokens = x.limits.video_tokens, .max_videos = x.limits.max_videos, .max_frames = x.limits.max_frames };
     };
     return out;
 }
