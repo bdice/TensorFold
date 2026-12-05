@@ -84,6 +84,8 @@ pub fn loadShape(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, pr
     const cut = try Cut.init(full_width, 1, 0); // every expert whole: --tp splits experts, not their channels
     const own = try Experts.init(count, world, rank);
     if (dims == 0 or dims % 32 != 0 or count == 0) return error.UnexpectedTensor;
+    // Fused BF16 MTP experts (e.g. RadixArk NVFP4's mtp.layers.0.mlp.experts.gate_up_proj): quantize to NVFP4 on load.
+    if (hasFusedBf16(store, prefix)) return loadFusedBf16AsNvfp4(a, d, store, prefix, own, count, dims, full_width);
     // F8_E4M3 weights load in their own loop; U8 (NVFP4) goes on to the threaded or one-expert paths below
     if (try formatOf(store, prefix) == .fp8g) return fp8.load(a, d, store, prefix, world, dims, full_width, count);
     // one GPU and the weight store: packed on threads (cuda_modelopt_threads.zig); other readers or 1 thread: this loop
@@ -142,6 +144,135 @@ fn formatOf(store: anytype, prefix: []const u8) !cuda.experts.Format {
         .f8_e4m3 => .fp8g,
         else => error.UnsupportedQuantization,
     };
+}
+
+fn hasFusedBf16(store: anytype, prefix: []const u8) bool {
+    var buf: [512]u8 = undefined;
+    const g0 = std.fmt.bufPrint(&buf, "{s}.experts.0.gate_proj.weight", .{prefix}) catch return false;
+    if (store.has(g0)) return false;
+    const gu = std.fmt.bufPrint(&buf, "{s}.experts.gate_up_proj", .{prefix}) catch return false;
+    return store.has(gu);
+}
+
+fn encodeE4m3Pos(val: f32) u8 {
+    if (!(val > 0)) return 0;
+    const v = @min(val, 448.0);
+    if (v < 0.001953125) return 0; // < 2^-9
+    if (v < 0.015625) { // subnormal < 2^-6
+        const m: u32 = @intFromFloat(@round(v * 512.0));
+        return @intCast(@max(1, @min(7, m)));
+    }
+    const e_f = @floor(@log2(v));
+    var exp: i32 = @intFromFloat(e_f);
+    const pow2 = std.math.pow(f32, 2.0, e_f);
+    var mant: i32 = @intFromFloat(@round((v / pow2 - 1.0) * 8.0));
+    if (mant >= 8) {
+        mant = 0;
+        exp += 1;
+    }
+    const biased = exp + 7;
+    if (biased <= 0) return 1;
+    if (biased >= 15) return 0x7E;
+    const code: u8 = @intCast((biased << 3) | mant);
+    return @min(code, 0x7E);
+}
+
+fn encodeE2m1(v: f32) u8 {
+    const sign: u8 = if (v < 0) 8 else 0;
+    const a = @abs(v);
+    const mag: u8 = if (a < 0.25) 0 else if (a < 0.75) 1 else if (a < 1.25) 2 else if (a < 1.75) 3 else if (a < 2.5) 4 else if (a < 3.5) 5 else if (a < 5.0) 6 else 7;
+    return sign | mag;
+}
+
+fn quantizeBf16MatrixToNvfp4(src: []const u8, n: usize, k: usize, codes: []u8, scales: []u8) f32 {
+    var max_abs: f32 = 0;
+    const total = n * k;
+    for (0..total) |idx| {
+        const bits = std.mem.readInt(u16, src[idx * 2 ..][0..2], .little);
+        const f: f32 = @bitCast(@as(u32, bits) << 16);
+        const a = @abs(f);
+        if (a > max_abs) max_abs = a;
+    }
+    const global: f32 = if (max_abs > 0) max_abs / (448.0 * 6.0) else 1.0;
+    const groups = k / 16;
+    for (0..n) |r| {
+        const row_src = src[r * k * 2 ..][0 .. k * 2];
+        const row_codes = codes[r * (k / 2) ..][0 .. k / 2];
+        const row_scales = scales[r * groups ..][0..groups];
+        for (0..groups) |g| {
+            var vals: [16]f32 = undefined;
+            var gmax: f32 = 0;
+            for (0..16) |j| {
+                const bits = std.mem.readInt(u16, row_src[(g * 16 + j) * 2 ..][0..2], .little);
+                const f: f32 = @bitCast(@as(u32, bits) << 16);
+                vals[j] = f;
+                const a = @abs(f);
+                if (a > gmax) gmax = a;
+            }
+            const sc_byte = encodeE4m3Pos(gmax / (6.0 * global));
+            row_scales[g] = sc_byte;
+            const sc_val: f32 = @floatCast(core.quant.fp8.e4m3(sc_byte));
+            const inv: f32 = if (sc_val > 0) 1.0 / (sc_val * global) else 0.0;
+            for (0..8) |p| {
+                const lo = encodeE2m1(vals[p * 2] * inv);
+                const hi = encodeE2m1(vals[p * 2 + 1] * inv);
+                row_codes[g * 8 + p] = lo | (hi << 4);
+            }
+        }
+    }
+    return global;
+}
+
+fn loadFusedBf16AsNvfp4(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, own: Experts, total_experts: usize, dims: usize, width: usize) !Owned {
+    defer store.release();
+    var buf: [512]u8 = undefined;
+    const gu = try store.get(try std.fmt.bufPrint(&buf, "{s}.experts.gate_up_proj", .{prefix}));
+    const dn = try store.get(try std.fmt.bufPrint(&buf, "{s}.experts.down_proj", .{prefix}));
+    if (!gu.is(.bf16, &.{ total_experts, 2 * width, dims }) or !dn.is(.bf16, &.{ total_experts, dims, width })) return error.UnexpectedTensor;
+    const up_bytes = try packedBytes(width, dims, 2);
+    const down_bytes = try packedBytes(dims, width, 1);
+    var up = try cuda.DeviceBuffer.alloc(d, own.count * up_bytes);
+    errdefer up.free();
+    var down = try cuda.DeviceBuffer.alloc(d, own.count * down_bytes);
+    errdefer down.free();
+    const up_globals = try a.alloc(f32, own.count * 2);
+    defer a.free(up_globals);
+    const down_globals = try a.alloc(f32, own.count);
+    defer a.free(down_globals);
+    const packed_up = try a.alloc(u32, up_bytes / 4);
+    defer a.free(packed_up);
+    const packed_down = try a.alloc(u32, down_bytes / 4);
+    defer a.free(packed_down);
+    const g_codes = try a.alloc(u8, width * dims / 2);
+    defer a.free(g_codes);
+    const g_scales = try a.alloc(u8, width * dims / 16);
+    defer a.free(g_scales);
+    const u_codes = try a.alloc(u8, width * dims / 2);
+    defer a.free(u_codes);
+    const u_scales = try a.alloc(u8, width * dims / 16);
+    defer a.free(u_scales);
+    const d_codes = try a.alloc(u8, dims * width / 2);
+    defer a.free(d_codes);
+    const d_scales = try a.alloc(u8, dims * width / 16);
+    defer a.free(d_scales);
+    const half_gu_bytes = width * dims * 2;
+    const dn_expert_bytes = dims * width * 2;
+    for (0..own.count) |i| {
+        const e = own.first + i;
+        const gu_e = gu.bytes[e * 2 * half_gu_bytes ..][0 .. 2 * half_gu_bytes];
+        const dn_e = dn.bytes[e * dn_expert_bytes ..][0..dn_expert_bytes];
+        up_globals[i * 2] = quantizeBf16MatrixToNvfp4(gu_e[0..half_gu_bytes], width, dims, g_codes, g_scales);
+        up_globals[i * 2 + 1] = quantizeBf16MatrixToNvfp4(gu_e[half_gu_bytes..], width, dims, u_codes, u_scales);
+        ex.packGateUp(packed_up, .{ g_codes, g_scales }, .{ u_codes, u_scales }, width, dims);
+        try up.upload(i * up_bytes, std.mem.sliceAsBytes(packed_up));
+        down_globals[i] = quantizeBf16MatrixToNvfp4(dn_e, dims, width, d_codes, d_scales);
+        ex.packOne(packed_down, d_codes, d_scales, dims, width);
+        try down.upload(i * down_bytes, std.mem.sliceAsBytes(packed_down));
+    }
+    var us = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(up_globals));
+    errdefer us.free();
+    const ds = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(down_globals));
+    return .{ .up = up, .down = down, .up_scale = us, .down_scale = ds, .width = width, .dims = dims, .count = own.count, .first = own.first };
 }
 
 test "expert-parallel ranges give each rank whole experts and cover every expert once" {

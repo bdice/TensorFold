@@ -34,6 +34,18 @@ pub fn openTokenizer(io: std.Io, a: Allocator, gpa: Allocator, dir: []const u8, 
             path.* = sub;
             return tok;
         } else |f| {
+            if (f == error.FileNotFound) {
+                const compat = try std.fs.path.join(a, &.{ dir, "tokenizer-compat" });
+                if (tokenizer.loadTokenizer(io, gpa, compat)) |tok| {
+                    path.* = compat;
+                    return tok;
+                } else |fc| {
+                    if (fc != error.FileNotFound) {
+                        path.* = compat;
+                        return fc;
+                    }
+                }
+            }
             // with no tokenizer/ either, the root's own refusal is the answer
             if (e == error.UnsupportedModel and f == error.FileNotFound) return e;
             path.* = sub;

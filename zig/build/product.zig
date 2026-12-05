@@ -34,6 +34,8 @@ const Options = struct {
     version: ?[]const u8,
     nvcc: ?[]const u8,
     prebuilt: ?[]const u8,
+    flashnext_35b: bool,
+    native_fp_decode: bool,
     /// the first option given that the product does not read (a development build option, or none at all)
     other: ?[]const u8,
 
@@ -48,6 +50,8 @@ const Options = struct {
             .version = b.option([]const u8, "version", "Release version, exactly MAJOR.MINOR.PATCH"),
             .nvcc = b.option([]const u8, "nvcc", "nvcc (or a wrapper) that builds the kernel images"),
             .prebuilt = b.option([]const u8, "fatbins", "absolute directory of prebuilt <name>.fatbin files, each checked for its one SASS profile"),
+            .flashnext_35b = b.option(bool, "flashnext-35b", "Build Flash Next CUDA kernels and geometry for Qwen4-35B-A3B") orelse false,
+            .native_fp_decode = b.option(bool, "native-fp-decode", "Enable SM120+ native PTX ISA 9.2 FP4/FP8 decode") orelse false,
             .other = null,
         };
         o.other = undeclared(b); // last: it declares only what the lines above did not
@@ -127,11 +131,23 @@ pub fn build(b: *std.Build, name: []const u8) void {
 
 /// The development `native` server for one SM, with every image built for it (nvcc) or checked (prebuilt).
 fn cudaServer(b: *std.Build, o: Options, build_options: *std.Build.Step.Options, sm: []const u8) *std.Build.Step.Compile {
-    return cudaProduct(b, o.target, o.optimize, o.nvcc, o.prebuilt, build_options, sm);
+    return cudaProduct(b, o.target, o.optimize, o.nvcc, o.prebuilt, build_options, sm, o.flashnext_35b, o.native_fp_decode);
+}
+
+fn withFlashNext35b(gpa: std.mem.Allocator, k: catalog.Kernel, on: bool) catalog.Kernel {
+    if (!on) return k;
+    for ([_][]const u8{ "flashnext_gdn", "flashnext_batch", "flashnext_hc", "flashnext_hcn" }) |name| {
+        if (std.mem.eql(u8, k.name, name)) {
+            var out = k;
+            out.flags = std.mem.concat(gpa, []const u8, &.{ k.flags, &.{"-DTF_FLASHNEXT_35B=1"} }) catch @panic("OOM");
+            return out;
+        }
+    }
+    return k;
 }
 
 /// The CUDA server; with neither nvcc nor prebuilt images, every image is an empty file, for a compile-only check.
-fn cudaProduct(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, nvcc: ?[]const u8, prebuilt: ?[]const u8, build_options: *std.Build.Step.Options, sm: []const u8) *std.Build.Step.Compile {
+fn cudaProduct(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, nvcc: ?[]const u8, prebuilt: ?[]const u8, build_options: *std.Build.Step.Options, sm: []const u8, flashnext_35b: bool, native_fp_decode: bool) *std.Build.Step.Compile {
     const cuda_build = @import("cuda.zig");
     const version: ?std.Build.LazyPath = if (nvcc) |tool| blk: {
         const run = b.addSystemCommand(&.{ tool, "--version" });
@@ -142,7 +158,8 @@ fn cudaProduct(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     var images: [catalog.kernels.len]?std.Build.LazyPath = @splat(null);
     const check = b.addRunArtifact(b.addExecutable(.{ .name = "check-product-fatbins", .root_module = b.createModule(.{ .root_source_file = b.path("zig/build/check_product_fatbins.zig"), .target = b.graph.host }) }));
     const empty = b.addWriteFiles();
-    for (catalog.kernels, &images) |k, *image| {
+    for (catalog.kernels, &images) |k_raw, *image| {
+        const k = withFlashNext35b(b.allocator, catalog.nativeFp(b.allocator, k_raw, native_fp_decode), flashnext_35b);
         if (nvcc) |tool| {
             image.* = @import("cuda_fatbin.zig").fatbin(b, tool, version.?, k, sm);
         } else if (prebuilt == null) {
@@ -174,7 +191,7 @@ pub fn windowsCompile(b: *std.Build) *std.Build.Step {
     options.addOption([]const u8, "version", @import("../../build.zig.zon").version);
     options.addOption(bool, "is_release", false);
     options.addOption(bool, "slide_test_hooks", false);
-    const exe = cudaProduct(b, target, .ReleaseSafe, null, null, options, "120");
+    const exe = cudaProduct(b, target, .ReleaseSafe, null, null, options, "120", false, false);
     const step = b.step("compile-native-cuda-windows", "Type-check the sm_120 Windows CUDA product (x86_64-windows-gnu), with empty kernel images");
     step.dependOn(&exe.step); // nothing asks for the binary, so the compiler checks without emitting or linking
     return step;

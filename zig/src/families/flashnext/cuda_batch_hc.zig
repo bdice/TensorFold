@@ -19,7 +19,7 @@ pub fn on() bool {
 
 /// Whether hc_w's read-out takes its normed rows from the writeback: native, nothing kept, 64 rows or more, unfused.
 pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
-    return n >= 64 and hc_w.down.native != null and std.meta.eql(keep, parts.HcKeep{}) and dims == 2560 and
+    return n >= 64 and hc_w.down.native != null and std.meta.eql(keep, parts.HcKeep{}) and (dims == 2560 or dims == 2048) and
         streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse and !promptFused(pass, hc_w, n);
 }
 

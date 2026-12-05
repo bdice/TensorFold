@@ -45,7 +45,8 @@ pub fn headShared(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !mtp.Shar
     const root = "language_model.mtp.layers.0.mlp.shared_expert";
     if (!store.has(root ++ ".gate_proj.weight")) return .{ .width = weights.moe_w };
     // whole routed experts beside it are the modelopt load, which holds every row; the legacy path keeps moe_w
-    if (!store.has("language_model.mtp.layers.0.mlp.experts.0.gate_proj.weight")) return .{ .width = weights.moe_w };
+    if (!store.has("language_model.mtp.layers.0.mlp.experts.0.gate_proj.weight") and
+        !store.has("language_model.mtp.layers.0.mlp.experts.gate_up_proj")) return .{ .width = weights.moe_w };
     const gate = try store.tensor(root ++ ".gate_proj.weight");
     const up = try store.tensor(root ++ ".up_proj.weight");
     const down = try store.tensor(root ++ ".down_proj.weight");

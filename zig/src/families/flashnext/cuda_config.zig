@@ -135,7 +135,16 @@ fn projection(q: std.json.ObjectMap, name: []const u8, algo: []const u8, group: 
     return holds(p.get("quant_algo") orelse return false, .{ .word = algo }) and int(p, "group_size") == group;
 }
 
+fn fp8BlockMismatch(text: std.json.ObjectMap, quant: std.json.ObjectMap) ?[]const u8 {
+    const bs = given(quant, "weight_block_size") orelse return "quantization_config.weight_block_size";
+    if (bs != .array or bs.array.items.len != 2 or !holds(bs.array.items[0], .{ .int = 128 }) or !holds(bs.array.items[1], .{ .int = 128 }))
+        return "quantization_config.weight_block_size";
+    return geometry(text);
+}
+
 fn modeloptMismatch(text: std.json.ObjectMap, quant: std.json.ObjectMap) ?[]const u8 {
+    if (holds(quant.get("quant_method") orelse return "quantization_config.quant_method", .{ .word = "fp8" }))
+        return fp8BlockMismatch(text, quant);
     if (!holds(quant.get("quant_method") orelse return "quantization_config.quant_method", .{ .word = "modelopt" })) return "quantization_config.quant_method";
     if (!holds(quant.get("quant_algo") orelse return "quantization_config.quant_algo", .{ .word = "MIXED_PRECISION" })) return "quantization_config.quant_algo";
     if (given(quant, "kv_cache_quant_algo") != null) return "quantization_config.kv_cache_quant_algo";

@@ -5,9 +5,10 @@ const cuda = @import("cuda");
 const embed = @import("cuda_embed.zig");
 const hc = @import("cuda_hc.zig");
 const qmm = @import("cuda_qmm.zig");
+const is_35b = @import("flashnext_build").is_35b;
 
 pub const nk: usize = 16;
-pub const nv: usize = 48;
+pub const nv: usize = if (is_35b) 32 else 48;
 pub const dk: usize = 128;
 pub const dv: usize = 128;
 pub const taps: usize = 4;

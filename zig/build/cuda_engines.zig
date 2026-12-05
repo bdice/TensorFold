@@ -59,6 +59,14 @@ pub fn flashnextModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize
     m.addImport("qwen_vision", qwen_vision);
     m.addImport("living", core.import_table.get("living").?);
     m.addImport("engine_api", api); // its disk image (cuda_disk.zig) names the rows store's types: family()'s, the server's
+    const fn_opts = b.addOptions();
+    const is_35b = if (b.user_input_options.get("flashnext-35b")) |v| switch (v) {
+        .flag => true,
+        .scalar => |s| std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "1"),
+        else => false,
+    } else false;
+    fn_opts.addOption(bool, "is_35b", is_35b);
+    m.addOptions("flashnext_build", fn_opts);
     return m;
 }
 
