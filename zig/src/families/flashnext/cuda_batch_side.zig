@@ -57,6 +57,17 @@ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usiz
     try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);
 }
 
+/// Shared expert scaled directly into moe_f32 [n, dims] for fused prompt MoE reduction (no s.y scatter).
+pub fn runToF32(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
+    const s = pass.s;
+    const glue = pass.tri.own orelse return error.NativeGlueRequired;
+    try pass.k.nativeMatmulFor(true, st, s.mixed, dims, n, native.shared[0].native.?, s.shared_gate, s.native_part, .bf16);
+    try pass.k.nativeMatmulFor(true, st, s.mixed, dims, n, native.shared[1].native.?, s.shared_up, s.native_part, .bf16);
+    try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
+    try pass.k.nativeMatmulFor(true, st, s.shared_act, native.shared_width, n, native.shared[2].native.?, s.shared_out, s.native_part, .f32);
+    try glue.sharedScale(st, s.shared_out, s.wts, s.moe_f32, n, dims, s.slots);
+}
+
 /// After y is cleared: the shared expert forked onto the side stream (one GPU, not a prompt fill), or null.
 pub fn fork(pass: anytype, native: anytype, n: usize) !?Side {
     const x = pass.s.side orelse return null;

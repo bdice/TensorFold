@@ -45,6 +45,7 @@ const Fns = struct {
     dense_mix: cuda.Function,
     shared_swiglu: cuda.Function,
     shared_scatter: cuda.Function,
+    shared_scale: cuda.Function,
     down: cuda.Function,
     reduce_act: cuda.Function,
     upmix: cuda.Function,
@@ -146,6 +147,7 @@ pub const Glue = struct {
             .dense_mix = try g.hc.function("fn_hc_dense_mix"),
             .shared_swiglu = try g.hc.function("fn_shared_swiglu"),
             .shared_scatter = try g.hc.function("fn_shared_scatter"),
+            .shared_scale = try g.hc.function("fn_shared_scale"),
             .down = try g.hc.function("fn_hc_down"),
             .reduce_act = try g.hc.function("fn_hc_reduce_act"),
             .upmix = try g.hc.function("fn_hc_upmix"),
@@ -449,6 +451,14 @@ pub const Glue = struct {
         ptrs(&a, &.{ shared, out });
         ints(&a, &.{ dims, slots });
         try go(g.f.shared_scatter, s, .{ rows, cdiv(dims, 256), 1 }, 256, 0, &a);
+    }
+
+    pub fn sharedScale(g: *const Glue, s: cuda.Stream, shared: u64, wts: u64, out: u64, rows: usize, dims: usize, slots: usize) !void {
+        if (slots == 0) return error.RowShape;
+        var a: cuda.Args = .{};
+        ptrs(&a, &.{ shared, wts, out });
+        ints(&a, &.{ dims, slots });
+        try go(g.f.shared_scale, s, .{ rows, cdiv(dims, 256), 1 }, 256, 0, &a);
     }
 
     pub fn hcReduceAct(g: *const Glue, s: cuda.Stream, part: u64, act: u64, xs: u64, inj: u64, sk: usize, rows: usize, streams: usize, low: usize, ndn: usize, has_inj: usize) !void {

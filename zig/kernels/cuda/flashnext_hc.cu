@@ -521,6 +521,15 @@ extern "C" __global__ void fn_shared_scatter(const float* SHARED, float* Y, int 
     if (j < D) Y[(static_cast<long long>(r) * SLOTS + SLOTS - 1) * D + j] = SHARED[static_cast<long long>(r) * D + j];
 }
 
+extern "C" __global__ void fn_shared_scale(const float* __restrict__ SHARED, const float* __restrict__ WTS,
+                                           float* __restrict__ OUT, int D, int SLOTS) {
+    const int r = blockIdx.x, j = blockIdx.y * blockDim.x + threadIdx.x;
+    if (j < D) {
+        const float w = WTS[static_cast<long long>(r) * SLOTS + SLOTS - 1];
+        OUT[static_cast<long long>(r) * D + j] = SHARED[static_cast<long long>(r) * D + j] * w;
+    }
+}
+
 // Training alone keeps the up rows; the existing serving functions above stay byte-identical.
 extern "C" __global__ void __launch_bounds__(256) fn_hc_upmix_up(const __nv_bfloat16* __restrict__ X, const float* __restrict__ XS,
                                                                  const uint4* __restrict__ W, const __nv_bfloat16* __restrict__ S,

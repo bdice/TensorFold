@@ -353,6 +353,7 @@ pub const Nvfp4Experts = struct {
     prompt_fns: [3]Function, // relu^2 up, SwiGLU gate-up, bf16 sums down
     pair_fns: [2]Function, // paired prompt SwiGLU gate-up and bf16 down, 128 pairs an item
     fact_fns: [2]Function, // the decode form's sums on prompt tiles: SwiGLU gate-up, fp32 down
+    fact_down_add: Function = undefined, // weighted atomicAdd directly into [tokens, dims] fp32
     warps: usize = 4,
 
     pub const cols = 32; // output columns a block
@@ -420,6 +421,8 @@ pub const Nvfp4Experts = struct {
             f.* = try mod.function(name);
             try f.allowDynamicShared(prompt_layout.promptSmem(parts, wn));
         }
+        e.fact_down_add = try mod.function("tf_nvfp4_fact_down_add");
+        try e.fact_down_add.allowDynamicShared(prompt_layout.promptSmem(1, fact_wn[1]));
         return e;
     }
 
@@ -476,6 +479,7 @@ pub const Nvfp4Experts = struct {
 
     /// The decode form's sums on the prompt tiles (experts_fact.zig).
     pub const runFact = @import("experts_fact.zig").runFact;
+    pub const runFactDownAdd = @import("experts_fact.zig").runFactDownAdd;
 
     /// Bytes of `count` experts' blocks for n outputs from k inputs: [E][n/32][k/32][parts][144] int32.
     pub fn bytes(count: usize, n: usize, k: usize, parts: usize) usize {

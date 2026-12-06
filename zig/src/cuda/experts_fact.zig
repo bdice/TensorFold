@@ -31,3 +31,26 @@ pub fn runFact(e: *const Nvfp4Experts, s: Stream, epi: Epi, in: Rows, l: Layer, 
     const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = Nvfp4Experts.promptSmem(if (gate) 2 else 1, wn) };
     try launch_.launch(e.fact_fns[fi], cfg, s, &a);
 }
+
+/// Weighted FP32 down projection accumulating directly into [tokens, dims] via atomicAdd.
+pub fn runFactDownAdd(e: *const Nvfp4Experts, s: Stream, in: Rows, l: Layer, p: Plan, out: u64, items: usize, skip: i32, wts: u64, out_slots: usize) !void {
+    const nb = l.dims / Nvfp4Experts.cols;
+    if (items < 1) return;
+    var a: launch_.Args = .{};
+    a.add(in.x);
+    a.add(@as(i32, @intCast(in.stride)));
+    a.add(@as(i32, 0));
+    a.add(l.down);
+    a.add(l.down_scale);
+    a.add(@as(i32, @intCast(l.width / 32)));
+    a.add(@as(i32, @intCast(nb)));
+    for ([_]u64{ p.items, p.counts, p.members, out }) |v| a.add(v);
+    a.add(@as(i32, @intCast(l.dims)));
+    a.add(@as(f32, 0.0));
+    a.add(skip);
+    a.add(wts);
+    a.add(@as(i32, @intCast(out_slots)));
+    const wn = Nvfp4Experts.fact_wn[1];
+    const cfg: launch_.Config = .{ .grid = .{ .x = @intCast(items * ((nb + wn - 1) / wn)), .y = 1, .z = 1 }, .block = .{ .x = @intCast(wn * 32), .y = 1, .z = 1 }, .shared = Nvfp4Experts.promptSmem(1, wn) };
+    try launch_.launch(e.fact_down_add, cfg, s, &a);
+}

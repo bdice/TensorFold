@@ -62,17 +62,24 @@ __device__ __forceinline__ float relu2(float a) {
 
 template <int EPI, int M, int RT>
 __device__ __forceinline__ void epilogue(const float (&acc)[M][RT][NTW][4], int r, void* out, int N, int col0, int pr0,
-                                         int pr1, bool v0, bool v1, float limit) {
+                                         int pr1, bool v0, bool v1, float limit,
+                                         const float* __restrict__ wts = nullptr, int out_slots = 0) {
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     if (!(h ? v1 : v0)) continue;
-    const size_t row = (size_t)(h ? pr1 : pr0) * N;
+    const int pr = h ? pr1 : pr0;
+    const size_t row = (EPI == 4) ? (size_t)(pr / out_slots) * N : (size_t)pr * N;
+    const float w = (EPI == 4) ? __ldg(wts + pr) : 1.0f;
 #pragma unroll
     for (int j = 0; j < NTW; ++j) {
       const int col = col0 + 8 * j;
       const float a0 = acc[0][r][j][2 * h], a1 = acc[0][r][j][2 * h + 1];
       if constexpr (EPI == 0) {
         *reinterpret_cast<float2*>(reinterpret_cast<float*>(out) + row + col) = make_float2(a0, a1);
+      } else if constexpr (EPI == 4) {
+        float* dst = reinterpret_cast<float*>(out) + row + col;
+        atomicAdd(dst, a0 * w);
+        atomicAdd(dst + 1, a1 * w);
       } else {
         float o0, o1;
         if constexpr (EPI == 1) {

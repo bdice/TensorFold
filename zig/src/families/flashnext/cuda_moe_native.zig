@@ -7,9 +7,15 @@ const zs = @import("cuda_zero_slice.zig");
 const shared = @import("cuda_batch_side.zig");
 const exchange = @import("cuda_moe_exchange.zig");
 const Kernels = @import("cuda_batch_kernels.zig").Kernels;
+const std = @import("std");
 
 const dims = wt.dims;
 const experts_n = wt.experts_n;
+
+fn fusedAddOn() bool {
+    const v = std.c.getenv("TF_FLASHNEXT_MOE_FUSED_ADD") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(v), "0");
+}
 
 /// moeBlockKeep's native layer: each routed pair's fp32 row into y [pairs, dims], the shared slot's on rank 0.
 pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan) !void {
@@ -61,6 +67,18 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
             const pt = nvfp4_tile.size(self.k, n);
             try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
             const items = cuda.grouped.maxItems(pairs, e, pt);
+            const has_fused_fields = comptime @hasField(@TypeOf(self.*), "hooks") and @hasField(@TypeOf(self.*), "pending_f32");
+            const use_fused_add = if (has_fused_fields)
+                self.hooks.prompt and native.world == 1 and pt != 16 and s.moe_f32 != 0 and side == null and self.tri.own != null and fusedAddOn()
+            else
+                false;
+            if (use_fused_add) {
+                try shared.runToF32(self, self.stream, native, n);
+                try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+                try self.k.nvfp4.runFactDownAdd(self.stream, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.moe_f32, items, skip, s.wts, s.slots);
+                if (has_fused_fields) self.pending_f32 = true;
+                return;
+            }
             try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
             try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
         },
