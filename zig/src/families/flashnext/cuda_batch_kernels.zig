@@ -43,6 +43,7 @@ pub const Forms = struct {
     readout_rows: usize = 64, // TF_FLASHNEXT_READOUT_ROWS (maxInt: never)
     fact_rows: usize = 64, // TF_FLASHNEXT_FACT_ROWS (maxInt: never)
     readout_fused: bool = true, // TF_FLASHNEXT_READOUT_FUSED
+    mx_min_n: usize = 1024, // TF_FLASHNEXT_PROMPT_MX128 (0: exact kernels in prompt passes too)
 
     pub fn resolve() Forms {
         return .{
@@ -53,6 +54,7 @@ pub const Forms = struct {
             .readout_rows = @import("cuda_chunk.zig").readoutTileRows(),
             .fact_rows = @import("cuda_nvfp4_tile.zig").factRows(),
             .readout_fused = @import("readout_fused.zig").on(),
+            .mx_min_n = @import("cuda_prompt_knobs.zig").mx128MinN(),
         };
     }
 };
@@ -136,6 +138,7 @@ pub const Kernels = struct {
         errdefer k.native_lane.unload();
         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
+        try k.native_lane.loadPromptMx(k.forms.mx_min_n);
         const sms = try currentSmCount(d);
         k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
         errdefer k.nvfp4.unload();
@@ -165,6 +168,11 @@ pub const Kernels = struct {
     /// A native projection over m rows on the lane (its 128-row tile for BF16 from qmmf.prompt_rows rows).
     pub fn nativeMatmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
         return k.native_lane.matmulOut(s, x, ldx, m, w, y, out, part);
+    }
+
+    pub fn nativeMatmulFor(k: *const Kernels, prompt: bool, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
+        if (prompt and k.native_lane.takesPromptMx(w)) return k.native_lane.matmulPromptMx(s, x, ldx, m, w, y, out);
+        return k.nativeMatmul(s, x, ldx, m, w, y, part, out);
     }
 
     /// TF_FLASHNEXT_PROFILE=1: each chunk's wall time (synchronized) and its host n-gram gather on stderr.
