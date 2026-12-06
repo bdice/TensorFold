@@ -290,4 +290,290 @@ __device__ __forceinline__ void upmix_body(const __nv_bfloat16* __restrict__ ACT
     }
 }
 
+// NVFP4 twin of down_body: same on-chip normalize over H, E2M1 + E4M3 group-16 + global scale weights.
+template <int MT, int STAGES>
+__device__ __forceinline__ void down_body_fp4(const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+                                              const float* __restrict__ SCALE, const uint2* __restrict__ W,
+                                              const uint8_t* __restrict__ BS, float w_scale,
+                                              float* __restrict__ PART, int M, int N, int K, int SK, int D, int NC, int SS,
+                                              float eps) {
+    using S = DnShape<MT, STAGES>;
+    constexpr int BM = S::BM;
+    extern __shared__ __align__(128) unsigned char buf[];
+    float* rinv_s = reinterpret_cast<float*>(buf + STAGES * S::STAGE);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, t4 = lane & 3;
+    const int KG = K / 64, per = KG / SK;
+    const int ct = blockIdx.x & 1, m0 = (blockIdx.x >> 1) * BM;
+
+    for (int i = tid; i < BM * SS; i += DN_THREADS)
+        rinv_s[(i / SS) * DN_SS + i % SS] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
+
+    const uint2* wp[3];
+    const uint8_t* sp[3];
+    bool valid[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int n8 = ct * DN_SPLIT + warp * 3 + j;
+        valid[j] = n8 * 8 < N && (ct == 1 || n8 < DN_SPLIT);
+        const size_t tile_base = static_cast<size_t>(n8 >> 3) * KG * 256;
+        wp[j] = W + tile_base + (n8 & 7) * 32 + lane;
+        sp[j] = BS + tile_base + ((n8 & 7) * 8 + 2 * t4) * 4;
+    }
+
+    auto stage = [&](int s) { return buf + s * S::STAGE; };
+    auto load = [&](int s, int g) {
+        unsigned char* p = stage(s);
+        for (int c = tid; c < BM * 8; c += DN_THREADS) {
+            const int r = c >> 3, ch = c & 7, row = min(m0 + r, M - 1);
+            cp16z(p + r * 128 + swz<8>(r, ch) * 16, H + static_cast<size_t>(row) * K + g * 64 + ch * 8, m0 + r < M);
+        }
+    };
+    auto loadb = [&](int g, uint2 (&b)[3], uint2 (&sq)[3]) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            b[j] = valid[j] ? __ldg(wp[j] + static_cast<size_t>(g) * 256) : make_uint2(0u, 0u);
+            sq[j] = valid[j] ? __ldg(reinterpret_cast<const uint2*>(sp[j] + static_cast<size_t>(g) * 256)) : make_uint2(0u, 0u);
+        }
+    };
+
+    float acc[MT][3][4], tot[MT][3][4];
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+
+#pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        if (s < KG) load(s, s);
+        commit();
+    }
+    uint2 bufa[3], bufb[3], sqa[3], sqb[3];
+    loadb(0, bufa, sqa);
+
+    auto body = [&](int it, uint2 (&cur)[3], uint2 (&cur_s)[3], uint2 (&nxt)[3], uint2 (&nxt_s)[3]) {
+        wait<STAGES - 2>();
+        __syncthreads();
+        const int next = it + STAGES - 1;
+        if (next < KG) load(next % STAGES, next);
+        commit();
+        if (it + 1 < KG) loadb(it + 1, nxt, nxt_s);
+        unsigned char* p = stage(it % STAGES);
+        {
+            const int s_id = (it * 64) / D;
+            for (int c = tid; c < BM * 8; c += DN_THREADS) {
+                const int r = c >> 3, ch = c & 7;
+                uint4* cell = reinterpret_cast<uint4*>(p + r * 128 + swz<8>(r, ch) * 16);
+                const uint4 raw = *cell;
+                const __nv_bfloat16* hv = reinterpret_cast<const __nv_bfloat16*>(&raw);
+                const float rv = rinv_s[r * DN_SS + s_id];
+                const float4 sa = __ldg(reinterpret_cast<const float4*>(SCALE + it * 64 + ch * 8));
+                const float4 sb = __ldg(reinterpret_cast<const float4*>(SCALE + it * 64 + ch * 8 + 4));
+                const float sv[8] = {sa.x, sa.y, sa.z, sa.w, sb.x, sb.y, sb.z, sb.w};
+                __nv_bfloat16 o8[8];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o8[i] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(bf(hv[i]), rv), sv[i]));
+                *cell = *reinterpret_cast<const uint4*>(o8);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            uint32_t a[MT][4];
+#pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                const int r = i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int ch = kt * 2 + (lane >> 4);
+                ldmatrix4(a[i], p + r * 128 + swz<8>(r, ch) * 16);
+            }
+#pragma unroll
+            for (int j = 0; j < 3; ++j)
+                if (valid[j]) {
+                    const uint32_t word = kt < 2 ? cur[j].x : cur[j].y;
+                    uint32_t b0, b1;
+#if TF_FP_NATIVE
+                    tf_common::e2m1_pairs(word, kt & 1, b0, b1);
+#else
+                    b0 = tf_common::fp4pair(word, (kt & 1) * 8);
+                    b1 = tf_common::fp4pair(word, (kt & 1) * 8 + 4);
+#endif
+                    const float s0 = tf_common::e4m3f(static_cast<uint8_t>(cur_s[j].x >> (8 * kt)));
+                    const float s1 = tf_common::e4m3f(static_cast<uint8_t>(cur_s[j].y >> (8 * kt)));
+#pragma unroll
+                    for (int i = 0; i < MT; ++i) {
+                        float d[4];
+                        mma0(d, a[i], b0, b1);
+                        acc[i][j][0] = __fmaf_rn(d[0], s0, acc[i][j][0]);
+                        acc[i][j][1] = __fmaf_rn(d[1], s1, acc[i][j][1]);
+                        acc[i][j][2] = __fmaf_rn(d[2], s0, acc[i][j][2]);
+                        acc[i][j][3] = __fmaf_rn(d[3], s1, acc[i][j][3]);
+                    }
+                }
+        }
+        if ((it + 1) % per == 0) {
+#pragma unroll
+            for (int i = 0; i < MT; ++i)
+#pragma unroll
+                for (int j = 0; j < 3; ++j)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        tot[i][j][e] = it + 1 == per ? acc[i][j][e] : __fadd_rn(tot[i][j][e], acc[i][j][e]);
+                        acc[i][j][e] = 0.0f;
+                    }
+        }
+    };
+    for (int it = 0; it < KG; it += 2) {
+        body(it, bufa, sqa, bufb, sqb);
+        if (it + 1 < KG) body(it + 1, bufb, sqb, bufa, sqa);
+    }
+    wait<0>();
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            if (!valid[j]) continue;
+            const int col = (ct * DN_SPLIT + warp * 3 + j) * 8 + 2 * t4;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = m0 + i * 16 + g8 + h * 8;
+                if (row >= M) continue;
+                float* dst = PART + static_cast<size_t>(row) * N + col;
+                const float v0 = tot[i][j][2 * h] * w_scale, v1 = tot[i][j][2 * h + 1] * w_scale;
+                if (col + 1 < N) {
+                    if ((N & 1) == 0) *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+                    else {
+                        dst[0] = v0;
+                        dst[1] = v1;
+                    }
+                } else if (col < N) dst[0] = v0;
+            }
+        }
+}
+
+// NVFP4 twin of upmix_body: act times NVFP4 up weights, gated onto on-chip normed streams, mixed into MIXED + XSM.
+template <int MT, int KG>
+__device__ __forceinline__ void upmix_body_fp4(const __nv_bfloat16* __restrict__ ACT, const uint2* __restrict__ W,
+                                               const uint8_t* __restrict__ BS, float w_scale,
+                                               const __nv_bfloat16* __restrict__ H, const float* __restrict__ PSS,
+                                               const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ MIXED,
+                                               float* __restrict__ XSM, int M, int D, int NC, float eps) {
+    using S = UpShape<MT, KG>;
+    constexpr int BM = S::BM, K = S::K, SS = 4;
+    extern __shared__ __align__(128) unsigned char buf[];
+    unsigned char* As = buf;
+    constexpr int ABYTES = S::A > S::PARTS ? S::A : S::PARTS;
+    __nv_bfloat16* Hs = reinterpret_cast<__nv_bfloat16*>(buf + ABYTES);
+    float* rinv_s = reinterpret_cast<float*>(buf + ABYTES + S::HS);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g8 = lane >> 2, t4 = lane & 3;
+    const int dt = D / 32;
+    const int m0 = (blockIdx.x / dt) * BM, d0 = (blockIdx.x % dt) * 32;
+    const int sw = warp >> 1, q0 = (warp & 1) * 2;
+
+    uint2 b[KG][2], sq[KG][2];
+    const uint2* wp[2];
+    const uint8_t* sp[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int c8 = sw * D + d0 + (q0 + j) * 8;
+        const size_t tile_base = static_cast<size_t>(c8 >> 6) * KG * 256;
+        const int n8_in = (c8 >> 3) & 7;
+        wp[j] = W + tile_base + n8_in * 32 + lane;
+        sp[j] = BS + tile_base + (n8_in * 8 + 2 * t4) * 4;
+    }
+#pragma unroll
+    for (int g = 0; g < KG; ++g)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            b[g][j] = __ldg(wp[j] + g * 256);
+            sq[g][j] = __ldg(reinterpret_cast<const uint2*>(sp[j] + g * 256));
+        }
+
+    for (int c = tid; c < BM * (K / 8); c += 256) {
+        const int r = c / (K / 8), cc = c % (K / 8), g = cc >> 3, ch = cc & 7, row = min(m0 + r, M - 1);
+        cp16z(As + r * (K * 2) + g * 128 + swz<8>(r, ch) * 16, ACT + static_cast<size_t>(row) * K + cc * 8, m0 + r < M);
+    }
+    for (int c = tid; c < BM * SS * 4; c += 256) {
+        const int r = c / (SS * 4), s = (c >> 2) % SS, q = c & 3, row = min(m0 + r, M - 1);
+        cp16z(reinterpret_cast<unsigned char*>(Hs) + ((r * SS + s) * 32 + q * 8) * 2,
+              H + static_cast<size_t>(row) * (SS * D) + s * D + d0 + q * 8, m0 + r < M);
+    }
+    commit();
+    for (int i = tid; i < BM * SS; i += 256) rinv_s[i] = rinv_of(PSS, min(m0 + i / SS, M - 1), i % SS, NC, SS, D, eps);
+    wait<0>();
+    __syncthreads();
+
+    float acc[MT][2][4];
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+#pragma unroll
+    for (int g = 0; g < KG; ++g)
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            uint32_t a[MT][4];
+#pragma unroll
+            for (int i = 0; i < MT; ++i) {
+                const int r = i * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+                const int ch = kt * 2 + (lane >> 4);
+                ldmatrix4(a[i], As + r * (K * 2) + g * 128 + swz<8>(r, ch) * 16);
+            }
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint32_t word = kt < 2 ? b[g][j].x : b[g][j].y;
+                uint32_t b0, b1;
+#if TF_FP_NATIVE
+                tf_common::e2m1_pairs(word, kt & 1, b0, b1);
+#else
+                b0 = tf_common::fp4pair(word, (kt & 1) * 8);
+                b1 = tf_common::fp4pair(word, (kt & 1) * 8 + 4);
+#endif
+                const float s0 = tf_common::e4m3f(static_cast<uint8_t>(sq[g][j].x >> (8 * kt)));
+                const float s1 = tf_common::e4m3f(static_cast<uint8_t>(sq[g][j].y >> (8 * kt)));
+#pragma unroll
+                for (int i = 0; i < MT; ++i) {
+                    float d[4];
+                    mma0(d, a[i], b0, b1);
+                    acc[i][j][0] = __fmaf_rn(d[0], s0, acc[i][j][0]);
+                    acc[i][j][1] = __fmaf_rn(d[1], s1, acc[i][j][1]);
+                    acc[i][j][2] = __fmaf_rn(d[2], s0, acc[i][j][2]);
+                    acc[i][j][3] = __fmaf_rn(d[3], s1, acc[i][j][3]);
+                }
+            }
+        }
+    __syncthreads();
+    float* part = reinterpret_cast<float*>(As);
+    float* mixed_s = part + BM * 4 * 32;
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int rr = i * 16 + g8 + 8 * (e >> 1), dd = (q0 + j) * 8 + 2 * t4 + (e & 1);
+                const float nv = rbf(__fmul_rn(__fmul_rn(bf(Hs[(rr * SS + sw) * 32 + dd]), rinv_s[rr * SS + sw]), SCALE[sw * D + d0 + dd]));
+                const float gate = bsig(rbf(acc[i][j][e] * w_scale));
+                part[(sw * BM + rr) * 32 + dd] = rbf(__fmul_rn(gate, nv));
+            }
+    __syncthreads();
+    for (int e = tid; e < BM * 32; e += 256) {
+        const int rr = e >> 5, dd = e & 31;
+        float total = 0.0f;
+#pragma unroll
+        for (int s = 0; s < SS; ++s) total = __fadd_rn(total, part[(s * BM + rr) * 32 + dd]);
+        const float m = rbf(__fdiv_rn(total, static_cast<float>(SS)));
+        mixed_s[e] = m;
+        if (m0 + rr < M) MIXED[static_cast<size_t>(m0 + rr) * D + d0 + dd] = __float2bfloat16_rn(m);
+    }
+    __syncthreads();
+    if (tid < BM && m0 + tid < M) {
+        float sum = 0.0f;
+        for (int k = 0; k < 32; ++k) sum = __fadd_rn(sum, mixed_s[tid * 32 + k]);
+        XSM[static_cast<size_t>(m0 + tid) * dt + d0 / 32] = sum;
+    }
+}
+
 }  // namespace hcn

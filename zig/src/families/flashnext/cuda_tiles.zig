@@ -97,7 +97,9 @@ pub const fused_rows: usize = 768;
 pub fn nativeFused(hc_w: HcW) bool {
     const down = hc_w.down.native orelse return false;
     const up = hc_w.up.native orelse return false;
-    return down.mode == .bf16 and up.mode == .bf16 and down.scale == 1.0 and up.scale == 1.0 and streams == 4 and
+    const mode_ok = (down.mode == .bf16 and up.mode == .bf16 and down.scale == 1.0 and up.scale == 1.0) or
+        (down.mode == .fp4 and up.mode == .fp4);
+    return mode_ok and streams == 4 and
         dims % 64 == 0 and down.k == wide and down.n == hc_w.n_down and down.n <= 336 and down.n % 2 == 0 and
         up.k == low and (low == 320 or low == 256) and up.n == wide;
 }
@@ -146,6 +148,25 @@ pub fn readoutFused(tri: anytype, k: *const Kernels, stream: cuda.Stream, s: *Sc
     const xs_act = s.xs_act + r0 * (low / 32) * 4;
     const inj = if (hc_w.has_inj == 1) s.inj + r0 * streams * 2 else act;
     const di = pickDown(n, k.tiles.sms);
+    if (down.mode == .fp4) {
+        var a: cuda.Args = .{};
+        for ([_]u64{ h, pss, hc_w.scale.ptr, down.codes, down.scales }) |v| a.add(v);
+        a.add(down.scale);
+        a.add(s.hc_part);
+        for ([_]usize{ n, down.n, down.k, cuda.qmmf.slices(down), dims, dims / 256, streams }) |v| a.add(cint(v));
+        a.add(eps);
+        try cuda.launch.launch(k.tiles.hcn_down_fp4[di], .{ .grid = .{ .x = @intCast(cdiv(n, 16 * tk.hcn_down_mt[di]) * 2) }, .block = .{ .x = 224 }, .shared = tk.hcnDownSmem(tk.hcn_down_mt[di]) }, stream, &a);
+        try tri.hcReduceAct(s.hc_part, act, xs_act, inj, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+        const mt = tk.hcn_up_mt;
+        var b: cuda.Args = .{};
+        for ([_]u64{ act, up.codes, up.scales }) |v| b.add(v);
+        b.add(up.scale);
+        for ([_]u64{ h, pss, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4 }) |v| b.add(v);
+        for ([_]usize{ n, dims, dims / 256 }) |v| b.add(cint(v));
+        b.add(eps);
+        try cuda.launch.launch(k.tiles.hcn_up_fp4, .{ .grid = .{ .x = @intCast(cdiv(n, 16 * mt) * (dims / 32)) }, .block = .{ .x = 256 }, .shared = tk.hcnUpSmem(mt) }, stream, &b);
+        return;
+    }
     try fusedDown(k.tiles.hcn_down[di], tk.hcn_down_mt[di], stream, h, pss, hc_w.scale.ptr, down, s.hc_part, n, eps);
     try tri.hcReduceAct(s.hc_part, act, xs_act, inj, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
     try fusedUpMix(k.tiles.hcn_up, stream, act, up, h, pss, hc_w.scale.ptr, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, eps);

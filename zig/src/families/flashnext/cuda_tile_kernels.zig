@@ -17,8 +17,10 @@ pub const cubin_fact_fold: [:0]const u8 = "_ZN4fact11fact_kernelILi64ELi128ELi2E
 pub const fact_smem: u32 = 3 * (2 * 64 * 64 + 2 * 128 * 16 + 2 * 2 * 128 * 2 + 2 * 64 * 4);
 /// The BF16 read-out's fused prompt tiles (flashnext_hcn.cu): the down in CTAs of 16 * mt rows, the up+mix at mt 3.
 pub const hcn_down_names = [_][:0]const u8{ "fn_hcn_down2", "fn_hcn_down3", "fn_hcn_down4" };
+pub const hcn_down_fp4_names = [_][:0]const u8{ "fn_hcn_down2_fp4", "fn_hcn_down3_fp4", "fn_hcn_down4_fp4" };
 pub const hcn_down_mt = [_]usize{ 2, 3, 4 };
 pub const hcn_up_name: [:0]const u8 = "fn_hcn_up3";
+pub const hcn_up_fp4_name: [:0]const u8 = "fn_hcn_up3_fp4";
 pub const hcn_up_mt: usize = 3;
 
 /// hcn::DnShape's shared bytes: three stages of 16 * mt rows of 64 columns, and the rows' scales.
@@ -40,7 +42,9 @@ pub const TileKernels = struct {
     hcf_up: cuda.Function,
     hcn_mod: cuda.Module,
     hcn_down: [hcn_down_names.len]cuda.Function,
+    hcn_down_fp4: [hcn_down_fp4_names.len]cuda.Function,
     hcn_up: cuda.Function,
+    hcn_up_fp4: cuda.Function,
     /// The device's SMs, over which the fused read-out picks its down tile.
     sms: usize,
     fexp_mod: cuda.Module,
@@ -73,8 +77,14 @@ pub const TileKernels = struct {
             f.* = try k.hcn_mod.function(sym);
             try f.allowDynamicShared(hcnDownSmem(mt));
         }
+        for (&k.hcn_down_fp4, hcn_down_fp4_names, hcn_down_mt) |*f, sym, mt| {
+            f.* = try k.hcn_mod.function(sym);
+            try f.allowDynamicShared(hcnDownSmem(mt));
+        }
         k.hcn_up = try k.hcn_mod.function(hcn_up_name);
         try k.hcn_up.allowDynamicShared(hcnUpSmem(hcn_up_mt));
+        k.hcn_up_fp4 = try k.hcn_mod.function(hcn_up_fp4_name);
+        try k.hcn_up_fp4.allowDynamicShared(hcnUpSmem(hcn_up_mt));
         var dev: c_int = 0;
         var sms: c_int = 0;
         try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
