@@ -76,6 +76,7 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
     switch (t.dtype) {
         .bf16 => {
             if (!t.is(.bf16, &.{ n, k })) return error.UnexpectedTensor;
+            if (projection.denseMxfp8Mode() != .off) return projection.denseAsMxfp8(a, d, t);
             return projection.dense(a, d, t);
         },
         .f8_e4m3 => {
@@ -119,7 +120,9 @@ pub fn loadStitched(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, pre
             at += t.bytes.len;
         }
         if (at != bytes.len) return error.UnexpectedTensor;
-        return projection.dense(a, d, .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = bytes });
+        const stitched: core.safetensors.Tensor = .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = bytes };
+        if (projection.denseMxfp8Mode() != .off) return projection.denseAsMxfp8(a, d, stitched);
+        return projection.dense(a, d, stitched);
     }
     if (first.dtype != .u32) return error.UnsupportedQuantization;
     if (first.rank == 2 and first.dim(1) == k / 4) return @import("cuda_tfq3.zig").loadMlx8StitchedDense(a, d, store, prefix, names, n, k);

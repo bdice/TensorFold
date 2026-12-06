@@ -180,7 +180,9 @@ pub const Engine = struct {
         const head_tensor = try e.store.tensor("language_model.lm_head.weight");
         if (head_tensor.dtype == .bf16) {
             if (!head_tensor.is(.bf16, &.{ vocab, dims })) return error.UnexpectedTensor;
-            e.head_q = try @import("cuda_projection.zig").dense(gpa, driver, if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor);
+            const ht = if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor;
+            const proj = @import("cuda_projection.zig");
+            e.head_q = if (proj.denseMxfp8Mode() == .all) try proj.denseAsMxfp8(gpa, driver, ht) else try proj.dense(gpa, driver, ht);
         } else if (head_tensor.dtype == .u32 and head_tensor.rank == 2 and head_tensor.dim(1) == dims / 4) {
             if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
             e.head_q = try @import("cuda_tfq3.zig").loadMlx8Dense(gpa, driver, &e.store, "language_model.lm_head", vocab, dims);
