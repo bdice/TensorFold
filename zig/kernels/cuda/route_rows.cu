@@ -115,3 +115,75 @@ extern "C" __global__ void __launch_bounds__(NT) tf_route_topk(const float* __re
         WTS[static_cast<long long>(r) * SLOTS + TOPK] = rbf(tf_sigmoid(rbf(row[NE])));
     }
 }
+
+// Top-k with dynamic cumulative-mass / max-k tail pruning: pruned slots emit NE (skip) and weight 0, kept renormalized.
+extern "C" __global__ void __launch_bounds__(NT) tf_route_topk_prune(
+        const float* __restrict__ L, int NL, int NE, int TOPK, int* __restrict__ PICK, float* __restrict__ WTS,
+        int SLOTS, int shared, int min_k, int max_k, float mass_thresh) {
+    __shared__ float sv[2][NT / 32];
+    __shared__ int si[2][NT / 32];
+    __shared__ float exs[16];
+    __shared__ int pks[16];
+    __shared__ int kept_k;
+    __shared__ float kept_sum;
+    const int r = blockIdx.x;
+    const float* row = L + static_cast<long long>(r) * NL;
+    float v[MOST];
+#pragma unroll
+    for (int j = 0; j < MOST; ++j) {
+        const int i = threadIdx.x + j * NT;
+        v[j] = i < NE ? row[i] : -INFINITY;
+    }
+    float top = 0.0f, total = 0.0f;
+    for (int k = 0; k < TOPK; ++k) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+#pragma unroll
+        for (int j = 0; j < MOST; ++j) {
+            const int i = threadIdx.x + j * NT;
+            if (v[j] > bv || (v[j] == bv && i < bi)) {
+                bv = v[j];
+                bi = i;
+            }
+        }
+        block_best(bv, bi, sv, si, k & 1);
+        if (k == 0) top = bv;
+#pragma unroll
+        for (int j = 0; j < MOST; ++j)
+            if (threadIdx.x + j * NT == bi) v[j] = -INFINITY;
+        const float ex = tf_exp(__fsub_rn(bv, top));
+        total = __fadd_rn(total, ex);
+        if (threadIdx.x == 0) {
+            exs[k] = ex;
+            pks[k] = bi;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int cap = (max_k > 0 && max_k < TOPK) ? max_k : TOPK;
+        const int floor_k = min_k < 1 ? 1 : (min_k > cap ? cap : min_k);
+        float cum = 0.0f;
+        int kk = 0;
+        for (int k = 0; k < cap; ++k) {
+            cum = __fadd_rn(cum, exs[k]);
+            kk = k + 1;
+            if (kk >= floor_k && mass_thresh > 0.0f && cum >= mass_thresh * total) break;
+        }
+        kept_k = kk;
+        kept_sum = cum;
+    }
+    __syncthreads();
+    if (threadIdx.x < TOPK) {
+        if (threadIdx.x < kept_k) {
+            PICK[static_cast<long long>(r) * SLOTS + threadIdx.x] = pks[threadIdx.x];
+            WTS[static_cast<long long>(r) * SLOTS + threadIdx.x] = rbf(__fdiv_rn(exs[threadIdx.x], kept_sum));
+        } else {
+            PICK[static_cast<long long>(r) * SLOTS + threadIdx.x] = NE;
+            WTS[static_cast<long long>(r) * SLOTS + threadIdx.x] = 0.0f;
+        }
+    }
+    if (shared && threadIdx.x == 0) {
+        PICK[static_cast<long long>(r) * SLOTS + TOPK] = NE;
+        WTS[static_cast<long long>(r) * SLOTS + TOPK] = rbf(tf_sigmoid(rbf(row[NE])));
+    }
+}

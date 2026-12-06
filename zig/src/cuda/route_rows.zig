@@ -26,12 +26,32 @@ pub const RouteRows = struct {
     few_fn: Function,
     wide_fn: Function,
     topk_fn: Function,
+    topk_prune_fn: Function = undefined,
+    prune_min_k: i32 = 4,
+    prune_max_k: i32 = 0,
+    prune_mass: f32 = 0.0,
 
     pub fn load(d: *const Driver) !RouteRows {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.route_rows);
         errdefer mod.unload();
-        const r: RouteRows = .{ .mod = mod, .logits_fn = try mod.function("tf_route_logits"), .few_fn = try mod.function("tf_route_logits_few"), .wide_fn = try mod.function("tf_route_logits_wide"), .topk_fn = try mod.function("tf_route_topk") };
+        var r: RouteRows = .{
+            .mod = mod,
+            .logits_fn = try mod.function("tf_route_logits"),
+            .few_fn = try mod.function("tf_route_logits_few"),
+            .wide_fn = try mod.function("tf_route_logits_wide"),
+            .topk_fn = try mod.function("tf_route_topk"),
+            .topk_prune_fn = try mod.function("tf_route_topk_prune"),
+        };
+        if (std.c.getenv("TF_FLASHNEXT_ROUTER_MIN_K")) |v| {
+            r.prune_min_k = std.fmt.parseInt(i32, std.mem.span(v), 10) catch 4;
+        }
+        if (std.c.getenv("TF_FLASHNEXT_ROUTER_MAX_K")) |v| {
+            r.prune_max_k = std.fmt.parseInt(i32, std.mem.span(v), 10) catch 0;
+        }
+        if (std.c.getenv("TF_FLASHNEXT_ROUTER_MASS")) |v| {
+            r.prune_mass = std.fmt.parseFloat(f32, std.mem.span(v)) catch 0.0;
+        }
         try r.few_fn.allowDynamicShared(few_shared);
         try r.wide_fn.allowDynamicShared(wide_shared);
         return r;
@@ -73,6 +93,13 @@ pub const RouteRows = struct {
         a.add(wts);
         a.add(@as(i32, @intCast(slots)));
         a.add(@as(i32, @intFromBool(shared)));
+        if (shared and top_k <= 16 and (g.prune_max_k > 0 or g.prune_mass > 0.0)) {
+            a.add(g.prune_min_k);
+            a.add(g.prune_max_k);
+            a.add(g.prune_mass);
+            try launch_.launch(g.topk_prune_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+            return;
+        }
         try launch_.launch(g.topk_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, s, &a);
     }
 };
