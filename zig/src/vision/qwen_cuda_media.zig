@@ -196,10 +196,41 @@ pub const Media = struct {
         errdefer m.deinit();
         errdefer @import("qwen_completion.zig").drain(enc.driver, enc.stream);
         var row: usize = 0;
-        // One bounded image per call, using the one shared tower and its reused scratch.
-        for (images) |im| {
-            if (@as(usize, im.at) + im.tokens > from) try enc.encode(enc.ctx, im.pixels, &.{.{ .h = im.gh, .w = im.gw }}, m.features.ptr + row * m.width * 2);
-            row += im.tokens;
+        var i: usize = 0;
+        // Batch consecutive needed images up to max_patches into one tower call to cut per-image syncs.
+        while (i < images.len) {
+            if (@as(usize, images[i].at) + images[i].tokens <= from) {
+                row += images[i].tokens;
+                i += 1;
+                continue;
+            }
+            var j = i;
+            var batch_patches: usize = 0;
+            var batch_tokens: usize = 0;
+            while (j < images.len and @as(usize, images[j].at) + images[j].tokens > from) : (j += 1) {
+                const p_cnt = @as(usize, images[j].gh) * images[j].gw;
+                if (j > i and batch_patches + p_cnt > vision.max_patches) break;
+                batch_patches += p_cnt;
+                batch_tokens += images[j].tokens;
+            }
+            if (j == i + 1) {
+                const im = images[i];
+                try enc.encode(enc.ctx, im.pixels, &.{.{ .h = im.gh, .w = im.gw }}, m.features.ptr + row * m.width * 2);
+            } else {
+                const grids = try a.alloc(vision.Grid, j - i);
+                defer a.free(grids);
+                const merged = try a.alloc(f32, batch_patches * vision.patch_width);
+                defer a.free(merged);
+                var off: usize = 0;
+                for (images[i..j], 0..) |im, k| {
+                    grids[k] = .{ .h = im.gh, .w = im.gw };
+                    @memcpy(merged[off..][0..im.pixels.len], im.pixels);
+                    off += im.pixels.len;
+                }
+                try enc.encode(enc.ctx, merged, grids, m.features.ptr + row * m.width * 2);
+            }
+            row += batch_tokens;
+            i = j;
         }
         try enc.stream.synchronize();
         return m;

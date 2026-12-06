@@ -164,6 +164,209 @@ extern "C" __global__ void __launch_bounds__(64) tf_qv_attention64(const __nv_bf
     qv_attention<64>(q, k, v, out, rows, heads, s0, n, scale);
 }
 
+static __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
+    __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+static __device__ __forceinline__ void mma_m16n8k16_bf16(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// FlashAttention-2 BF16 Tensor Core vision attention: 4 warps (128 threads), BM=64, BN=64, fp32 online softmax.
+template <int HD>
+__device__ void qv_attention_tc(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+                                const __nv_bfloat16* __restrict__ v, __nv_bfloat16* __restrict__ out, int rows,
+                                int heads, int s0, int n, float scale) {
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr int HD_PAD = (HD + 15) & ~15;
+    constexpr int K_TILES = HD_PAD / 16;
+    constexpr int D_TILES = HD_PAD / 8;
+
+    __shared__ __nv_bfloat16 ks[BN][HD_PAD + 4];
+    __shared__ __nv_bfloat16 vs_t[HD_PAD][BN + 4];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int head = blockIdx.y;
+    const int q_base = blockIdx.x * BM + warp * 16;
+    const long long base = static_cast<long long>(head) * rows + s0;
+
+    auto load_q2 = [&](int qr, int d0) -> uint32_t {
+        if (qr >= n || d0 >= HD) return 0u;
+        const __nv_bfloat16* p = q + (base + qr) * HD + d0;
+        __nv_bfloat16 lo = p[0];
+        __nv_bfloat16 hi = (d0 + 1 < HD) ? p[1] : __float2bfloat16_rn(0.0f);
+        __nv_bfloat162 pair = __halves2bfloat162(lo, hi);
+        return *reinterpret_cast<const uint32_t*>(&pair);
+    };
+
+    uint32_t qa[K_TILES][4];
+#pragma unroll
+    for (int kt = 0; kt < K_TILES; ++kt) {
+        const int k0 = kt * 16;
+        qa[kt][0] = load_q2(q_base + g, k0 + 2 * t);
+        qa[kt][1] = load_q2(q_base + g + 8, k0 + 2 * t);
+        qa[kt][2] = load_q2(q_base + g, k0 + 2 * t + 8);
+        qa[kt][3] = load_q2(q_base + g + 8, k0 + 2 * t + 8);
+    }
+
+    float acc[D_TILES][4];
+#pragma unroll
+    for (int dt = 0; dt < D_TILES; ++dt) {
+        acc[dt][0] = 0.0f;
+        acc[dt][1] = 0.0f;
+        acc[dt][2] = 0.0f;
+        acc[dt][3] = 0.0f;
+    }
+    float m0 = -INFINITY, m1 = -INFINITY;
+    float l0 = 0.0f, l1 = 0.0f;
+
+    const __nv_bfloat16 zero_bf = __float2bfloat16_rn(0.0f);
+    for (int t0 = 0; t0 < n; t0 += BN) {
+        const int count = min(BN, n - t0);
+        for (int i = tid; i < BN * HD_PAD; i += 128) {
+            const int r = i / HD_PAD;
+            const int d = i % HD_PAD;
+            const bool ok = (r < count) && (d < HD);
+            const __nv_bfloat16 kv = ok ? k[(base + t0 + r) * HD + d] : zero_bf;
+            const __nv_bfloat16 vv = ok ? v[(base + t0 + r) * HD + d] : zero_bf;
+            ks[r][d] = kv;
+            vs_t[d][r] = vv;
+        }
+        __syncthreads();
+
+        float S[8][4];
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            S[nt][0] = 0.0f;
+            S[nt][1] = 0.0f;
+            S[nt][2] = 0.0f;
+            S[nt][3] = 0.0f;
+            const int n0 = nt * 8;
+#pragma unroll
+            for (int kt = 0; kt < K_TILES; ++kt) {
+                const int k0 = kt * 16;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&ks[n0 + g][k0 + 2 * t]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&ks[n0 + g][k0 + 2 * t + 8]);
+                mma_m16n8k16_bf16(S[nt], qa[kt], b0, b1);
+            }
+        }
+
+        float rm0 = -INFINITY, rm1 = -INFINITY;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int c0 = nt * 8 + 2 * t;
+            const int c1 = c0 + 1;
+            S[nt][0] = (c0 < count) ? (S[nt][0] * scale) : -INFINITY;
+            S[nt][1] = (c1 < count) ? (S[nt][1] * scale) : -INFINITY;
+            S[nt][2] = (c0 < count) ? (S[nt][2] * scale) : -INFINITY;
+            S[nt][3] = (c1 < count) ? (S[nt][3] * scale) : -INFINITY;
+            rm0 = fmaxf(rm0, fmaxf(S[nt][0], S[nt][1]));
+            rm1 = fmaxf(rm1, fmaxf(S[nt][2], S[nt][3]));
+        }
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+        rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+        rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+        const float mn0 = fmaxf(m0, rm0);
+        const float mn1 = fmaxf(m1, rm1);
+        const float corr0 = (m0 == -INFINITY) ? 0.0f : __expf(m0 - mn0);
+        const float corr1 = (m1 == -INFINITY) ? 0.0f : __expf(m1 - mn1);
+#pragma unroll
+        for (int dt = 0; dt < D_TILES; ++dt) {
+            acc[dt][0] *= corr0;
+            acc[dt][1] *= corr0;
+            acc[dt][2] *= corr1;
+            acc[dt][3] *= corr1;
+        }
+        l0 *= corr0;
+        l1 *= corr1;
+        m0 = mn0;
+        m1 = mn1;
+
+        float ps0 = 0.0f, ps1 = 0.0f;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            S[nt][0] = __expf(S[nt][0] - m0);
+            S[nt][1] = __expf(S[nt][1] - m0);
+            S[nt][2] = __expf(S[nt][2] - m1);
+            S[nt][3] = __expf(S[nt][3] - m1);
+            ps0 += S[nt][0] + S[nt][1];
+            ps1 += S[nt][2] + S[nt][3];
+        }
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 1);
+        ps0 += __shfl_xor_sync(0xffffffffu, ps0, 2);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 1);
+        ps1 += __shfl_xor_sync(0xffffffffu, ps1, 2);
+        l0 += ps0;
+        l1 += ps1;
+
+#pragma unroll
+        for (int kp = 0; kp < 4; ++kp) {
+            uint32_t pa[4];
+            pa[0] = pack_bf16x2(S[2 * kp][0], S[2 * kp][1]);
+            pa[1] = pack_bf16x2(S[2 * kp][2], S[2 * kp][3]);
+            pa[2] = pack_bf16x2(S[2 * kp + 1][0], S[2 * kp + 1][1]);
+            pa[3] = pack_bf16x2(S[2 * kp + 1][2], S[2 * kp + 1][3]);
+            const int r0 = kp * 16;
+#pragma unroll
+            for (int dt = 0; dt < D_TILES; ++dt) {
+                const int d0 = dt * 8;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&vs_t[d0 + g][r0 + 2 * t]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&vs_t[d0 + g][r0 + 2 * t + 8]);
+                mma_m16n8k16_bf16(acc[dt], pa, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    const float il0 = 1.0f / l0;
+    const float il1 = 1.0f / l1;
+    const int row0 = q_base + g;
+    const int row1 = q_base + g + 8;
+#pragma unroll
+    for (int dt = 0; dt < D_TILES; ++dt) {
+        const int c0 = dt * 8 + 2 * t;
+        const int c1 = c0 + 1;
+        if (row0 < n) {
+            __nv_bfloat16* op0 = out + static_cast<long long>(s0 + row0) * heads * HD + head * HD;
+            if (c0 < HD) op0[c0] = __float2bfloat16_rn(acc[dt][0] * il0);
+            if (c1 < HD) op0[c1] = __float2bfloat16_rn(acc[dt][1] * il0);
+        }
+        if (row1 < n) {
+            __nv_bfloat16* op1 = out + static_cast<long long>(s0 + row1) * heads * HD + head * HD;
+            if (c0 < HD) op1[c0] = __float2bfloat16_rn(acc[dt][2] * il1);
+            if (c1 < HD) op1[c1] = __float2bfloat16_rn(acc[dt][3] * il1);
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_qv_attention72_tc(const __nv_bfloat16* __restrict__ q,
+                                                                       const __nv_bfloat16* __restrict__ k,
+                                                                       const __nv_bfloat16* __restrict__ v,
+                                                                       __nv_bfloat16* __restrict__ out, int rows,
+                                                                       int heads, int s0, int n, float scale) {
+    qv_attention_tc<72>(q, k, v, out, rows, heads, s0, n, scale);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_qv_attention64_tc(const __nv_bfloat16* __restrict__ q,
+                                                                       const __nv_bfloat16* __restrict__ k,
+                                                                       const __nv_bfloat16* __restrict__ v,
+                                                                       __nv_bfloat16* __restrict__ out, int rows,
+                                                                       int heads, int s0, int n, float scale) {
+    qv_attention_tc<64>(q, k, v, out, rows, heads, s0, n, scale);
+}
+
 // y = gelu(bf16(acc + b)), the tanh form (gelu_pytorch_tanh) or the erf form (nn.GELU), computed in fp32, bf16 out.
 extern "C" __global__ void __launch_bounds__(256) tf_qv_bias_gelu(const float* __restrict__ acc,
                                                                   const __nv_bfloat16* __restrict__ bias,

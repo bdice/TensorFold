@@ -220,8 +220,8 @@ pub const Tower = struct {
         errdefer t.lib.close();
         t.mod = try cuda.Module.load(d, cuda.kernels.qwen_vision);
         errdefer t.mod.unload();
-        inline for (@typeInfo(Fns).@"struct".field_names) |name| @field(t.f, name) = try t.mod.function(if (comptime std.mem.eql(u8, name, "attention")) "tf_qv_attention72" else "tf_qv_" ++ name);
-        if (c.headDim() == 64) t.f.attention = try t.mod.function("tf_qv_attention64");
+        inline for (@typeInfo(Fns).@"struct".field_names) |name| @field(t.f, name) = try t.mod.function(if (comptime std.mem.eql(u8, name, "attention")) "tf_qv_attention72_tc" else "tf_qv_" ++ name);
+        if (c.headDim() == 64) t.f.attention = try t.mod.function("tf_qv_attention64_tc");
         t.arena = try DeviceBuffer.alloc(d, weightBytes(c) + scratchBytes(c, max_patches));
         errdefer t.arena.free();
         try t.arena.fill8(0, null); // touched once now: the driver commits memory on first touch, slowly
@@ -366,7 +366,7 @@ pub const Tower = struct {
             var s0: usize = 0;
             for (grids) |g| {
                 const len = @as(usize, g.h) * g.w;
-                try t.go(t.f.attention, (len + 63) / 64, heads, 64, .{ q, k, v, att, int(n), int(heads), int(s0), int(len), scale });
+                try t.go(t.f.attention, (len + 63) / 64, heads, 128, .{ q, k, v, att, int(n), int(heads), int(s0), int(len), scale });
                 s0 += len;
             }
             try mm.run(n, hidden, hidden, att, b.proj_w, acc, ws, ws_len, t.s);
