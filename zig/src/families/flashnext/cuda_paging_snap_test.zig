@@ -216,7 +216,7 @@ test "paged snapshots: .rows copies save's attention rows at their kept offsets,
         const saved = Fake.copies;
         const n = Fake.n;
         Fake.n = 0;
-        const filled = try snap.prepare(std.testing.allocator, &d, s.fed, s.history, false, .full);
+        const filled = try snap.prepare(std.testing.allocator, &d, s.fed, s.history, .full, .bf16, null);
         defer snap.drop(std.testing.allocator, stream, filled);
         try snap.finish(stream, &s, null, filled);
         // both buffers sit at the fake's one address: each copy .rows makes is save's, in save's order

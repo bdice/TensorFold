@@ -43,6 +43,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     const late_fits = o.tp == 1;
     if (Draft.lateWanted() == true and !late_fits) return error.FlashNextKeepLateUnsupported;
     Draft.late_on = (Draft.lateWanted() orelse true) and late_fits;
+    // --kv-cache fp8 (cuda_kv.zig) is written and read by our own glue on one rank, on contiguous caches, and the learner's passes keep bf16
+    if (o.kv8 and (o.tp != 1 or captured != null or o.slide or page_tokens > 0)) return error.Fp8KvUnsupported;
     const driver: *cuda.Driver = @constCast(ctx.d);
     const own = try gpa.create(Cuda);
     errdefer gpa.destroy(own);
@@ -73,6 +75,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.engine = try prompt.Engine.initRank(gpa, io, driver, &own.stream, dir, o.tp, o.rank);
     errdefer own.engine.deinit();
     own.engine.chunk = chunk;
+    own.engine.kv = if (o.kv8) .fp8 else .bf16;
     if (own.ranks) |r| {
         r.engine = own.engine;
         own.engine.collective = &r.collective;
@@ -84,6 +87,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         if (own.set != null) return error.VisionCapturedSetUnsupported;
         own.vision = try images.Vision.load(gpa, io, driver, own.stream, dir, limits, o.rank, own.glue.f.prep_media, own.glue.f.pool_media, own.glue.f.prep_media_paged, own.glue.f.pool_media_paged);
         own.engine.image_factory = own.vision;
+        if (o.kv8) own.vision.?.prep8 = own.glue.f.prep_media_kv8;
     }
     errdefer if (own.vision) |v| v.deinit();
     // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
@@ -122,12 +126,13 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     own.lanes = .empty;
     own.next = 0;
     if (o.slide) own.lay = try @import("cuda_slide.zig").layoutOf(gpa, io, dir);
-    const own_seq_bytes = try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), own.engine.heads);
+    const kv = own.engine.kv;
+    const own_seq_bytes = if (kv == .fp8) prompt.seqBytesFor(kv, window, own.engine.heads) else try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), own.engine.heads);
     var stream_bytes = own_seq_bytes;
     if (own.head) |h| {
-        stream_bytes += mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads);
+        stream_bytes += mtp.Draft.bytesKv(window, h.ids.len, own.engine.chunk, own.engine.heads, kv);
     } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
-    if (o.vision) |v| stream_bytes += @as(usize, v.totalTokens()) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * o.context;
+    if (o.vision) |v| stream_bytes += visionStreamBytes(v, o.context);
     if (page_tokens > 0) {
         // the lane's head runs at the engine's chunk: its cache on the stream's pages, its buffers in the run
         own.kv.head = if (own.head) |h| .{ .draft_n = h.ids.len, .rows = own.engine.chunk } else null;
@@ -169,4 +174,19 @@ pub fn comparison(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, ctx:
     set.deinit();
     std.log.info("flashnext: the captured set at {s} lacks Flash Next's kernels; its own glue runs", .{dir});
     return null;
+}
+
+/// Device bytes each admitted stream allocates at a `window`-token cache on one rank: its sequence and, with the MTP head
+/// (`head_ids` its draft vocabulary, null without it), the head's cache and window buffers.
+pub fn streamBytes(kv: prompt.kv_format.Kv, window: usize, head_ids: ?usize, chunk: usize, tp_head: bool) usize {
+    var n = prompt.seqBytesFor(kv, window, .full);
+    if (head_ids) |ids| {
+        n += mtp.Draft.bytesKv(window, ids, chunk, .full, kv);
+    } else if (tp_head) n += mtp.Draft.bytesKv(window, 1, chunk, .full, kv);
+    return n;
+}
+
+/// A stream's image rows: the features it holds and 16 bytes of each context position's row bookkeeping.
+fn visionStreamBytes(v: anytype, context: usize) usize {
+    return @as(usize, v.totalTokens()) * @import("cuda_prompt_wt.zig").dims * 2 + 16 * context;
 }

@@ -321,10 +321,10 @@ test "a resumed prompt sends only the images past its resume through the tower, 
     // a kept state at 4 holds the first image: only the second goes through the tower
     var b = try v.media.Media.init(t.gpa, .{ .ctx = &warm, .config = t.c, .driver = &d, .stream = t.s, .splice = .{ .d = &d, .handle = null }, .encode = Count.encode }, &ids, &images, .{}, 4);
     defer b.deinit();
-    try t_.expectEqual(@as(usize, 2), cold.n); // main encodes both, resumed or not
+    try t_.expectEqual(@as(usize, 1), cold.n); // batched into one tower call for both cold images
     try t_.expectEqual(@as(usize, 1), warm.n);
     try t_.expect(warm.pixels[0] == images[1].pixels.ptr);
-    try t_.expectEqual(cold.outs[1] - a.features.ptr, warm.outs[0] - b.features.ptr);
+    try t_.expectEqual(@as(u64, t.c.out_hidden * 2), warm.outs[0] - b.features.ptr);
     // the splice rows, positions and delta stay a cold pass's, from every image
     try t_.expectEqualSlices(i32, a.plan.src, b.plan.src);
     try t_.expectEqualSlices(i32, a.plan.pos, b.plan.pos);

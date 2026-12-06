@@ -31,6 +31,14 @@ const CacheTri = struct {
         fill(ikc, n * 8, 0x55);
     }
 
+    pub fn attnPrepKv8(_: @This(), _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, _: anytype, q: u64, kc: u64, vc: u64, iq: u64, ikc: u64, _: anytype, n: usize, _: anytype, _: anytype) !void {
+        fill(q, n * 4, 0x11);
+        fill(iq, n * 4, 0x22);
+        fill(kc, n * 8, 0x33);
+        fill(vc, n * 8, 0x44);
+        fill(ikc, n * 8, 0x55);
+    }
+
     pub fn qsaPool(_: @This(), _: anytype, pooled: u64, _: anytype, _: anytype, _: anytype, _: anytype, n: usize, _: anytype) !void {
         fill(pooled, n * 8, 0x66);
     }
