@@ -81,6 +81,7 @@ pub const Kernels = struct {
     tiles: tk.TileKernels,
     /// qmmf's lane, BF16 projections from qmmf.prompt_rows rows on its 128-row tile (TF_FLASHNEXT_PROMPT_BF16=0: off).
     native_lane: cuda.qmmf.Lane,
+    prompt_fp4: ?cuda.nvfp4.Prompt = null,
     nvfp4: cuda.experts.Nvfp4Experts,
     /// Block-FP8 routed experts (the MTP head of NVIDIA's NVFP4 checkpoint; cuda_moe_native.zig).
     fp8: cuda.experts.Fp8Experts,
@@ -120,6 +121,7 @@ pub const Kernels = struct {
         k.tfq3 = null;
         k.tfq5 = null;
         k.expert_tile = null;
+        k.prompt_fp4 = null;
         k.qmm = try cuda.Module.load(d, cuda.kernels.qmm);
         errdefer k.qmm.unload();
         k.experts = try cuda.Module.load(d, cuda.kernels.experts);
@@ -139,6 +141,8 @@ pub const Kernels = struct {
         const bf16 = try @import("sys").environment.read(bool, "TF_FLASHNEXT_PROMPT_BF16", true);
         if (bf16) try k.native_lane.loadPrompt(d); // the shapes qmmf-prompt-bench times
         try k.native_lane.loadPromptMx(k.forms.mx_min_n);
+        k.prompt_fp4 = if (@import("cuda_projection.zig").denseNvfp4Mode() != .off) try cuda.nvfp4.Prompt.load(d) else null;
+        errdefer if (k.prompt_fp4) |*p| p.unload();
         const sms = try currentSmCount(d);
         k.nvfp4 = try cuda.experts.Nvfp4Experts.load(d, @intCast(sms));
         errdefer k.nvfp4.unload();
@@ -172,6 +176,9 @@ pub const Kernels = struct {
 
     pub fn nativeMatmulFor(k: *const Kernels, prompt: bool, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, part: u64, out: cuda.qmmf.Out) !void {
         if (prompt and k.native_lane.takesPromptMx(w)) return k.native_lane.matmulPromptMx(s, x, ldx, m, w, y, out);
+        if (prompt and w.mode == .fp4 and m >= 64 and w.n >= 256) {
+            if (k.prompt_fp4) |p| return p.matmulOut(s, x, ldx, m, w, y, out);
+        }
         return k.nativeMatmul(s, x, ldx, m, w, y, part, out);
     }
 
@@ -207,6 +214,7 @@ pub const Kernels = struct {
         if (k.tfq5) |*t| t.unload();
         if (k.tfq3) |*t| t.unload();
         if (k.expert_tile) |*tile| tile.unload();
+        if (k.prompt_fp4) |*p| p.unload();
         k.fp8.unload();
         k.nvfp4.unload();
         k.native_lane.unload();

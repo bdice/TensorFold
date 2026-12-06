@@ -76,6 +76,7 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
     switch (t.dtype) {
         .bf16 => {
             if (!t.is(.bf16, &.{ n, k })) return error.UnexpectedTensor;
+            if (projection.denseNvfp4Mode() != .off) return projection.denseAsNvfp4(a, d, t);
             if (projection.denseMxfp8Mode() != .off) return projection.denseAsMxfp8(a, d, t);
             return projection.dense(a, d, t);
         },
@@ -121,6 +122,7 @@ pub fn loadStitched(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, pre
         }
         if (at != bytes.len) return error.UnexpectedTensor;
         const stitched: core.safetensors.Tensor = .{ .dtype = .bf16, .rank = 2, .shape = .{ n, k, 1, 1, 1 }, .bytes = bytes };
+        if (projection.denseNvfp4Mode() != .off) return projection.denseAsNvfp4(a, d, stitched);
         if (projection.denseMxfp8Mode() != .off) return projection.denseAsMxfp8(a, d, stitched);
         return projection.dense(a, d, stitched);
     }

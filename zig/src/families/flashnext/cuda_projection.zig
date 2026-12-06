@@ -34,6 +34,110 @@ pub fn denseMxfp8Mode() DenseMxfp8 {
     return .off;
 }
 
+pub const DenseNvfp4 = enum { off, safe, layers, all };
+
+pub fn denseNvfp4Mode() DenseNvfp4 {
+    const raw = std.c.getenv("TF_FLASHNEXT_DENSE_NVFP4") orelse return .off;
+    const s = std.mem.span(raw);
+    if (std.mem.eql(u8, s, "safe") or std.mem.eql(u8, s, "nohc")) return .safe;
+    if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "layers")) return .layers;
+    if (std.mem.eql(u8, s, "all")) return .all;
+    return .off;
+}
+
+fn encodeE4m3Pos(val: f32) u8 {
+    if (!(val > 0)) return 0;
+    const v = @min(val, 448.0);
+    if (v < 0.001953125) return 0;
+    if (v < 0.015625) {
+        const m: u32 = @intFromFloat(@round(v * 512.0));
+        return @intCast(@max(1, @min(7, m)));
+    }
+    const e_f = @floor(@log2(v));
+    var exp: i32 = @intFromFloat(e_f);
+    const pow2 = std.math.pow(f32, 2.0, e_f);
+    var mant: i32 = @intFromFloat(@round((v / pow2 - 1.0) * 8.0));
+    if (mant >= 8) {
+        mant = 0;
+        exp += 1;
+    }
+    const biased = exp + 7;
+    if (biased <= 0) return 1;
+    if (biased >= 15) return 0x7E;
+    const code: u8 = @intCast((biased << 3) | mant);
+    return @min(code, 0x7E);
+}
+
+fn encodeE2m1(v: f32) u8 {
+    const sign: u8 = if (v < 0) 8 else 0;
+    const a = @abs(v);
+    const mag: u8 = if (a < 0.25) 0 else if (a < 0.75) 1 else if (a < 1.25) 2 else if (a < 1.75) 3 else if (a < 2.5) 4 else if (a < 3.5) 5 else if (a < 5.0) 6 else 7;
+    return sign | mag;
+}
+
+/// Quantize a row-major BF16 weight [n, k] into NVFP4 (group-16 E4M3 scales + E2M1 codes + FP32 global scale) on load.
+pub fn denseAsNvfp4(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safetensors.Tensor) !Projection {
+    if (t.rank != 2 or t.dtype != .bf16 or t.dim(0) == 0 or t.dim(1) == 0 or t.dim(1) % 64 != 0)
+        return error.UnexpectedTensor;
+    const n = t.dim(0);
+    const k = t.dim(1);
+    const count = try std.math.mul(usize, n, k);
+    if (t.bytes.len != try std.math.mul(usize, count, 2)) return error.UnexpectedTensor;
+    var max_abs: f32 = 0;
+    for (0..count) |idx| {
+        const bits = std.mem.readInt(u16, t.bytes[idx * 2 ..][0..2], .little);
+        const f: f32 = @bitCast(@as(u32, bits) << 16);
+        const a = @abs(f);
+        if (a > max_abs) max_abs = a;
+    }
+    const global: f32 = if (max_abs > 0) max_abs / (448.0 * 6.0) else 1.0;
+    const groups = k / 16;
+    const raw_codes = try gpa.alloc(u8, count / 2);
+    defer gpa.free(raw_codes);
+    const raw_scales = try gpa.alloc(u8, n * groups);
+    defer gpa.free(raw_scales);
+    for (0..n) |row| {
+        const row_src = t.bytes[row * k * 2 ..][0 .. k * 2];
+        const row_codes = raw_codes[row * (k / 2) ..][0 .. k / 2];
+        const row_scales = raw_scales[row * groups ..][0..groups];
+        for (0..groups) |g| {
+            var vals: [16]f32 = undefined;
+            var gmax: f32 = 0;
+            for (0..16) |j| {
+                const bits = std.mem.readInt(u16, row_src[(g * 16 + j) * 2 ..][0..2], .little);
+                const f: f32 = @bitCast(@as(u32, bits) << 16);
+                vals[j] = f;
+                const a = @abs(f);
+                if (a > gmax) gmax = a;
+            }
+            const sc_byte = encodeE4m3Pos(gmax / (6.0 * global));
+            row_scales[g] = sc_byte;
+            const sc_val: f32 = @floatCast(core.quant.fp8.e4m3(sc_byte));
+            const inv: f32 = if (sc_val > 0) 1.0 / (sc_val * global) else 0.0;
+            for (0..8) |p| {
+                const lo = encodeE2m1(vals[p * 2] * inv);
+                const hi = encodeE2m1(vals[p * 2 + 1] * inv);
+                row_codes[g * 8 + p] = lo | (hi << 4);
+            }
+        }
+    }
+    const npad = cuda.nvfp4.padded(n);
+    const words = try gpa.alloc(u32, (npad / 64) * (k / 64) * 512);
+    defer gpa.free(words);
+    const scales = try gpa.alloc(u8, npad * groups);
+    defer gpa.free(scales);
+    cuda.nvfp4.packWords(words, raw_codes, n, k);
+    cuda.nvfp4.packScales(scales, raw_scales, n, k);
+    var p = Projection.empty(driver);
+    p.w = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(words));
+    errdefer p.w.free();
+    p.s = try cuda.DeviceBuffer.fromHost(driver, scales);
+    p.n = n;
+    p.k = k;
+    p.native = cuda.nvfp4.weight(p.w.ptr, p.s.ptr, global, n, k);
+    return p;
+}
+
 fn encodeE4m3(v: f32) u8 {
     const u: u32 = @bitCast(v);
     const sign: u8 = @intCast((u >> 24) & 0x80);
