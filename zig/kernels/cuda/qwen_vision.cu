@@ -1,6 +1,7 @@
 // Qwen3.5 vision tower kernels (0.6.6's --vision in bf16); epilogues add the bias to cuBLASLt's fp32, round once.
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include "common/cp_async.cuh"
 
 __device__ __forceinline__ float bf(__nv_bfloat16 v) { return __bfloat162float(v); }
 __device__ __forceinline__ float rnd(float v) { return __bfloat162float(__float2bfloat16_rn(v)); }
@@ -177,7 +178,17 @@ static __device__ __forceinline__ void mma_m16n8k16_bf16(float d[4], const uint3
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// FlashAttention-2 BF16 Tensor Core vision attention: 4 warps (128 threads), BM=64, BN=64, fp32 online softmax.
+static __device__ __forceinline__ void ldmatrix_x2(uint32_t& b0, uint32_t& b1, const void* addr) {
+    const uint32_t p = tf_common::smem(addr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(p));
+}
+
+static __device__ __forceinline__ void ldmatrix_x2_trans(uint32_t& b0, uint32_t& b1, const void* addr) {
+    const uint32_t p = tf_common::smem(addr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(p));
+}
+
+// FlashAttention-2 BF16 Tensor Core vision attention: 4 warps (128 threads), BM=64, BN=64, 2-stage cp.async, ldmatrix.
 template <int HD>
 __device__ void qv_attention_tc(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
                                 const __nv_bfloat16* __restrict__ v, __nv_bfloat16* __restrict__ out, int rows,
@@ -185,11 +196,14 @@ __device__ void qv_attention_tc(const __nv_bfloat16* __restrict__ q, const __nv_
     constexpr int BM = 64;
     constexpr int BN = 64;
     constexpr int HD_PAD = (HD + 15) & ~15;
+    constexpr int STRIDE = HD_PAD + 8;  // 16B aligned + 16B pad to eliminate bank conflicts
+    constexpr int HD_CHUNKS = HD / 8;   // 9 for HD=72, 8 for HD=64 (16B each)
     constexpr int K_TILES = HD_PAD / 16;
     constexpr int D_TILES = HD_PAD / 8;
+    constexpr float LOG2E = 1.4426950408889634f;
 
-    __shared__ __nv_bfloat16 ks[BN][HD_PAD + 4];
-    __shared__ __nv_bfloat16 vs_t[HD_PAD][BN + 4];
+    __shared__ __align__(16) __nv_bfloat16 ks[2][BN][STRIDE];
+    __shared__ __align__(16) __nv_bfloat16 vs[2][BN][STRIDE];
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -199,6 +213,15 @@ __device__ void qv_attention_tc(const __nv_bfloat16* __restrict__ q, const __nv_
     const int head = blockIdx.y;
     const int q_base = blockIdx.x * BM + warp * 16;
     const long long base = static_cast<long long>(head) * rows + s0;
+
+    if constexpr (HD_PAD > HD) {
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        for (int i = tid; i < 2 * BN; i += 128) {
+            const int st = i / BN, r = i % BN;
+            *reinterpret_cast<uint4*>(&ks[st][r][HD]) = z4;
+            *reinterpret_cast<uint4*>(&vs[st][r][HD]) = z4;
+        }
+    }
 
     auto load_q2 = [&](int qr, int d0) -> uint32_t {
         if (qr >= n || d0 >= HD) return 0u;
@@ -229,18 +252,36 @@ __device__ void qv_attention_tc(const __nv_bfloat16* __restrict__ q, const __nv_
     }
     float m0 = -INFINITY, m1 = -INFINITY;
     float l0 = 0.0f, l1 = 0.0f;
+    const float scale_log2 = scale * LOG2E;
 
-    const __nv_bfloat16 zero_bf = __float2bfloat16_rn(0.0f);
-    for (int t0 = 0; t0 < n; t0 += BN) {
+    auto load_tile = [&](int stage, int t0) {
         const int count = min(BN, n - t0);
-        for (int i = tid; i < BN * HD_PAD; i += 128) {
-            const int r = i / HD_PAD;
-            const int d = i % HD_PAD;
-            const bool ok = (r < count) && (d < HD);
-            const __nv_bfloat16 kv = ok ? k[(base + t0 + r) * HD + d] : zero_bf;
-            const __nv_bfloat16 vv = ok ? v[(base + t0 + r) * HD + d] : zero_bf;
-            ks[r][d] = kv;
-            vs_t[d][r] = vv;
+        constexpr int TOTAL = BN * HD_CHUNKS;
+#pragma unroll
+        for (int i = tid; i < TOTAL; i += 128) {
+            const int r = i / HD_CHUNKS;
+            const int ch = i % HD_CHUNKS;
+            const bool ok = r < count;
+            const long long off = (base + t0 + (ok ? r : 0)) * HD + ch * 8;
+            tf_common::cp16z(&ks[stage][r][ch * 8], k + off, ok);
+            tf_common::cp16z(&vs[stage][r][ch * 8], v + off, ok);
+        }
+    };
+
+    if (n > 0) {
+        load_tile(0, 0);
+        tf_common::cp_commit();
+    }
+
+    for (int ti = 0, t0 = 0; t0 < n; ++ti, t0 += BN) {
+        const int cur = ti & 1;
+        const int count = min(BN, n - t0);
+        if (t0 + BN < n) {
+            load_tile(cur ^ 1, t0 + BN);
+            tf_common::cp_commit();
+            tf_common::cp_wait<1>();
+        } else {
+            tf_common::cp_wait<0>();
         }
         __syncthreads();
 
@@ -255,8 +296,8 @@ __device__ void qv_attention_tc(const __nv_bfloat16* __restrict__ q, const __nv_
 #pragma unroll
             for (int kt = 0; kt < K_TILES; ++kt) {
                 const int k0 = kt * 16;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&ks[n0 + g][k0 + 2 * t]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&ks[n0 + g][k0 + 2 * t + 8]);
+                uint32_t b0, b1;
+                ldmatrix_x2(b0, b1, &ks[cur][n0 + (lane & 7)][k0 + ((lane >> 3) & 1) * 8]);
                 mma_m16n8k16_bf16(S[nt], qa[kt], b0, b1);
             }
         }
@@ -266,10 +307,10 @@ __device__ void qv_attention_tc(const __nv_bfloat16* __restrict__ q, const __nv_
         for (int nt = 0; nt < 8; ++nt) {
             const int c0 = nt * 8 + 2 * t;
             const int c1 = c0 + 1;
-            S[nt][0] = (c0 < count) ? (S[nt][0] * scale) : -INFINITY;
-            S[nt][1] = (c1 < count) ? (S[nt][1] * scale) : -INFINITY;
-            S[nt][2] = (c0 < count) ? (S[nt][2] * scale) : -INFINITY;
-            S[nt][3] = (c1 < count) ? (S[nt][3] * scale) : -INFINITY;
+            S[nt][0] = (c0 < count) ? (S[nt][0] * scale_log2) : -INFINITY;
+            S[nt][1] = (c1 < count) ? (S[nt][1] * scale_log2) : -INFINITY;
+            S[nt][2] = (c0 < count) ? (S[nt][2] * scale_log2) : -INFINITY;
+            S[nt][3] = (c1 < count) ? (S[nt][3] * scale_log2) : -INFINITY;
             rm0 = fmaxf(rm0, fmaxf(S[nt][0], S[nt][1]));
             rm1 = fmaxf(rm1, fmaxf(S[nt][2], S[nt][3]));
         }
@@ -280,8 +321,8 @@ __device__ void qv_attention_tc(const __nv_bfloat16* __restrict__ q, const __nv_
 
         const float mn0 = fmaxf(m0, rm0);
         const float mn1 = fmaxf(m1, rm1);
-        const float corr0 = (m0 == -INFINITY) ? 0.0f : __expf(m0 - mn0);
-        const float corr1 = (m1 == -INFINITY) ? 0.0f : __expf(m1 - mn1);
+        const float corr0 = (m0 == -INFINITY) ? 0.0f : exp2f(m0 - mn0);
+        const float corr1 = (m1 == -INFINITY) ? 0.0f : exp2f(m1 - mn1);
 #pragma unroll
         for (int dt = 0; dt < D_TILES; ++dt) {
             acc[dt][0] *= corr0;
@@ -297,10 +338,10 @@ __device__ void qv_attention_tc(const __nv_bfloat16* __restrict__ q, const __nv_
         float ps0 = 0.0f, ps1 = 0.0f;
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
-            S[nt][0] = __expf(S[nt][0] - m0);
-            S[nt][1] = __expf(S[nt][1] - m0);
-            S[nt][2] = __expf(S[nt][2] - m1);
-            S[nt][3] = __expf(S[nt][3] - m1);
+            S[nt][0] = exp2f(S[nt][0] - m0);
+            S[nt][1] = exp2f(S[nt][1] - m0);
+            S[nt][2] = exp2f(S[nt][2] - m1);
+            S[nt][3] = exp2f(S[nt][3] - m1);
             ps0 += S[nt][0] + S[nt][1];
             ps1 += S[nt][2] + S[nt][3];
         }
@@ -322,8 +363,8 @@ __device__ void qv_attention_tc(const __nv_bfloat16* __restrict__ q, const __nv_
 #pragma unroll
             for (int dt = 0; dt < D_TILES; ++dt) {
                 const int d0 = dt * 8;
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&vs_t[d0 + g][r0 + 2 * t]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&vs_t[d0 + g][r0 + 2 * t + 8]);
+                uint32_t b0, b1;
+                ldmatrix_x2_trans(b0, b1, &vs[cur][r0 + (lane & 15)][d0]);
                 mma_m16n8k16_bf16(acc[dt], pa, b0, b1);
             }
         }
