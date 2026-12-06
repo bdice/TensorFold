@@ -158,8 +158,21 @@ fn cint(v: usize) c_int {
 }
 
 /// The draft vocabulary's ids, sorted (Python draft_token_ids("default")): column j of the draft head is ids[j].
+/// TF_FLASHNEXT_DRAFT_VOCAB=N keeps the first N - special regular BPE tokens plus all special tokens (>= 248000).
 pub fn draftIds(gpa: std.mem.Allocator) ![]u32 {
-    return proposal.legacy.ids(gpa, @import("proposal_table.zig").text, .{ .vocab = vocab, .skip_past_vocab = true, .delimiters = " \t\r\n," });
+    const full = try proposal.legacy.ids(gpa, @import("proposal_table.zig").text, .{ .vocab = vocab, .skip_past_vocab = true, .delimiters = " \t\r\n," });
+    const raw = std.c.getenv("TF_FLASHNEXT_DRAFT_VOCAB") orelse return full;
+    const cap = std.fmt.parseInt(usize, std.mem.span(raw), 10) catch return full;
+    if (cap < 1024 or cap >= full.len) return full;
+    defer gpa.free(full);
+    var special_start = full.len;
+    while (special_start > 0 and full[special_start - 1] >= 248000) special_start -= 1;
+    const special_n = full.len - special_start;
+    const regular_n = if (cap > special_n) @min(cap - special_n, special_start) else 0;
+    const out = try gpa.alloc(u32, regular_n + special_n);
+    @memcpy(out[0..regular_n], full[0..regular_n]);
+    @memcpy(out[regular_n..], full[special_start..]);
+    return out;
 }
 
 // ---- sampling ------------------------------------------------------------------------------------------------------
