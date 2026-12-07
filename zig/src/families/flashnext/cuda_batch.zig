@@ -73,6 +73,7 @@ pub const LayerKeep = parts.LayerKeep;
 pub const Keep = parts.Keep;
 pub const Span = parts.Span;
 pub const MoeAdd = parts.MoeAdd;
+pub const TapCapture = parts.TapCapture;
 pub const pocket_stride = parts.pocket_stride;
 pub const Hooks = parts.Hooks;
 pub const Mark = parts.Mark;
@@ -549,6 +550,25 @@ pub fn Pass(comptime Tri: type) type {
                 } else {
                     try self.writeback(0, n);
                     try self.readoutKeep(lw.attn_hc, 0, n, keep.attn_hc);
+                }
+                if (self.hooks.taps) |tp| {
+                    for (tp.layers, 0..) |tap_id, slot| {
+                        if (tap_id + 1 == layer) {
+                            const ntaps = tp.layers.len;
+                            if (self.lanes.len > 0) {
+                                var row0: usize = 0;
+                                for (self.lanes) |l| {
+                                    if (l.taps != 0) try self.copyCols(s.mixed + row0 * dims * 2, dims, l.taps + slot * dims * 2, ntaps * dims, dims, l.rows);
+                                    row0 += l.rows;
+                                }
+                            } else if (tp.row0 < n) {
+                                const m = n - tp.row0;
+                                if (tp.mixed != 0) try self.copyCols(s.mixed + tp.row0 * dims * 2, dims, tp.mixed + slot * dims * 2, ntaps * dims, dims, m);
+                                if (tp.streams != 0) try self.copyCols(s.h + tp.row0 * wide * 2, wide, tp.streams + slot * wide * 2, ntaps * wide, wide, m);
+                            }
+                            break;
+                        }
+                    }
                 }
                 self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null);
                 if (lw.linear) {

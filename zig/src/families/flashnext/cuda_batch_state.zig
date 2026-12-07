@@ -137,6 +137,14 @@ comptime {
     std.debug.assert(layers_n <= 64); // MoeAdd.layers holds a bit a layer
 }
 
+/// Target tap capture for DFlash2: mixed attention input and/or 4-stream H entering layer (tap_id + 1).
+pub const TapCapture = struct {
+    mixed: u64 = 0,
+    streams: u64 = 0,
+    row0: usize = 0,
+    layers: []const usize = &.{},
+};
+
 /// A caller's view into the pass. Without any, the pass is the server's prompt pass.
 pub const Hooks = struct {
     logits: Logits = .last,
@@ -145,6 +153,8 @@ pub const Hooks = struct {
     keep: ?*Keep = null,
     /// Device [rows, wide] bf16: every row's streams after the last MoE write-back (the MTP head's input); 0: none.
     streams: u64 = 0,
+    /// Optional target-layer tap capture (DFlash2); null: no capture.
+    taps: ?TapCapture = null,
     /// A training pass's adds to each layer's MoE output, in place of the model's own (Model.pocket).
     moe_add: ?MoeAdd = null,
     /// The rows are prompt tokens (a fill), not a decode or verify window.
@@ -543,7 +553,7 @@ pub const scoreStride = sizes.scoreStride;
 pub const scoreBytes = sizes.scoreBytes;
 
 /// One stream's rows in a shared pass from `pos` on its own caches, and its window's rollback, hidden rows and scores.
-pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*const Keep = null, streams: u64 = 0, logits: u64 = 0 };
+pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*const Keep = null, streams: u64 = 0, logits: u64 = 0, taps: u64 = 0 };
 
 /// The engine's resident weights the pass reads.
 pub const Model = struct {

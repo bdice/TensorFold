@@ -89,6 +89,7 @@ pub fn run(comptime Cuda: type, comptime open: anytype, comptime restore: anytyp
     self.stream = stream;
     self.ranks = &rank;
     self.head = if (drafting) &head else null;
+    self.dflash2 = null;
     self.lanes = .empty;
     self.parts = .{};
     defer self.lanes.deinit(a);

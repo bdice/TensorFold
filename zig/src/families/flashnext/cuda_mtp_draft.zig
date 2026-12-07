@@ -7,6 +7,7 @@ const batch = @import("cuda_batch.zig");
 const prompt = @import("cuda_prompt.zig");
 const gdn = @import("cuda_gdn.zig");
 const mtp = @import("cuda_mtp.zig");
+const dflash2 = @import("cuda_dflash2.zig");
 const pages = @import("cuda_pages.zig");
 const kv_format = @import("cuda_kv.zig");
 
@@ -125,6 +126,10 @@ pub const Draft = struct {
     best_ahead: bool = false,
     /// TF_FLASHNEXT_GRAPH_TAIL: the verify queued that reduction after its pass, so draws skips its own.
     best_queued: bool = false,
+    /// True when this Draft backs DFlash2 instead of the 1-layer MTP head (no MTP KV caches allocated).
+    dflash2_only: bool = false,
+    /// Per-stream DFlash2 sliding-window KV ring, verify taps, and cursor.
+    df: dflash2.SeqState = .{},
 
     /// `saved`'s pieces and the spares' size at the model's heads: conv windows, projection rows, tail, n-gram rows.
     pub const Layout = struct {
@@ -172,6 +177,57 @@ pub const Draft = struct {
         const head = headBytes(cap, kv);
         const log = if (late()) logBytes() else 0;
         return head + @max(rows, l.rows) * wide * 2 + wide * 2 + l.rows * vocab * 2 + draft_n * 2 + bestBytes(l.rows) + l.saved + linear_n * l.state + log;
+    }
+
+    /// bytes for a DFlash2 stream: verify buffers + DFlash2 ring + vtaps (no MTP KV cache or prompt streams).
+    pub fn bytesDFlash2(h: Heads, cfg: dflash2.DConfig) usize {
+        const l = Layout.of(h);
+        const log = if (late()) logBytes() else 0;
+        return l.rows * vocab * 2 + bestBytes(l.rows) + l.saved + linear_n * l.state + log + dflash2.SeqState.bytes(cfg, l.rows);
+    }
+
+    /// Initialize verify-window rollback buffers + DFlash2 per-stream ring/vtaps without allocating MTP caches.
+    pub fn initDFlash2(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, cap: usize, h: Heads, cfg: dflash2.DConfig) !Draft {
+        const l: Layout = .of(h);
+        const zero: cuda.DeviceBuffer = .{ .d = driver, .ptr = 0, .len = 0 };
+        var d: Draft = .{
+            .gen = @import("cuda_window_graph.zig").nextGen(),
+            .stream = stream,
+            .gpa = gpa,
+            .cap = cap,
+            .kv = .bf16,
+            .rows_cap = l.rows,
+            .kc = zero,
+            .vc = zero,
+            .ikc = zero,
+            .pooled = zero,
+            .streams = zero,
+            .out = zero,
+            .logits = undefined,
+            .dlogits = zero,
+            .best = undefined,
+            .saved = undefined,
+            .host = undefined,
+            .layout = l,
+            .dflash2_only = true,
+        };
+        d.logits = try cuda.DeviceBuffer.alloc(driver, l.rows * vocab * 2);
+        errdefer d.logits.free();
+        d.best = try cuda.DeviceBuffer.alloc(driver, bestBytes(l.rows));
+        errdefer d.best.free();
+        d.saved = try cuda.DeviceBuffer.alloc(driver, d.layout.saved);
+        errdefer d.saved.free();
+        if (late()) d.log = try cuda.DeviceBuffer.alloc(driver, logBytes());
+        errdefer if (d.log) |*b| b.free();
+        var made: usize = 0;
+        errdefer for (d.spare[0..made]) |*b| b.free();
+        while (made < linear_n) : (made += 1) d.spare[made] = try cuda.DeviceBuffer.alloc(driver, d.layout.state);
+        d.df = try dflash2.SeqState.init(driver, stream, cfg, l.rows);
+        errdefer d.df.deinit();
+        d.host = try gpa.alloc(u16, l.rows * vocab);
+        errdefer gpa.free(d.host);
+        d.point();
+        return d;
     }
 
     /// Drafting streams keep a partly kept window's DeltaNet rows pending (set at load; TF_FLASHNEXT_KEEP_LATE=0: off).
@@ -387,18 +443,21 @@ pub const Draft = struct {
     pub fn deinit(d: *Draft) void {
         if (d.stream) |stream| cuda.completion.drain(stream.d, stream, "Flash Next draft work did not drain before release");
         d.gpa.free(d.host);
+        d.df.deinit();
         for (&d.spare) |*b| b.free();
         if (d.log) |*b| b.free();
         d.saved.free();
         d.best.free();
-        d.dlogits.free();
+        if (!d.dflash2_only) {
+            d.dlogits.free();
+            d.out.free();
+            d.streams.free();
+            d.pooled.free();
+            d.ikc.free();
+            d.vc.free();
+            d.kc.free();
+        }
         d.logits.free();
-        d.out.free();
-        d.streams.free();
-        d.pooled.free();
-        d.ikc.free();
-        d.vc.free();
-        d.kc.free();
     }
 
     /// Drop the head's cache (a new prompt).

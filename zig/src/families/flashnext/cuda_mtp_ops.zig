@@ -8,6 +8,7 @@ const parts = @import("cuda_batch_state.zig");
 const prompt = @import("cuda_prompt.zig");
 const gdn = @import("cuda_gdn.zig");
 const mtp = @import("cuda_mtp.zig");
+const dflash2 = @import("cuda_dflash2.zig");
 const plan = @import("cuda_mtp_plan.zig");
 const roll = @import("cuda_mtp_roll.zig");
 const pieces = @import("cuda_mtp_pieces.zig");
@@ -117,9 +118,17 @@ pub fn Ops(comptime Tri: type) type {
         e: *prompt.Engine,
         tri: Tri,
         h: *Head,
+        df: ?*dflash2.Drafter = null,
         main: ?Main = null,
 
         const Self = @This();
+
+        fn absorbVerified(o: Self, d: *Draft, keep: usize) !void {
+            const df = o.df orelse return;
+            if (!d.dflash2_only or keep == 0) return;
+            if (d.df.cur.end != d.fed0) return;
+            try df.absorb(&o.e.batch_k, o.stream(), &d.df, d.df.vtaps.ptr, 0, d.fed0, keep, 0);
+        }
 
         fn forwardMain(o: Self, seq: *prompt.Seq, ids: []const u32, hooks: batch.Hooks) !void {
             if (o.main) |m| return m.forward(m.ptr, seq, ids, hooks);
@@ -324,13 +333,15 @@ pub fn Ops(comptime Tri: type) type {
             if (!mtp.rowsOk(n)) return error.WindowTooWide;
             if (seq.fed + n > seq.cap) return error.PromptTooLong;
             if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads; // its spares swap with the sequence's states
+            if (d.rows > 0) try o.absorbVerified(d, d.rows);
             d.settle(seq);
             const keeps = try o.lateBefore(seq, d, n);
             d.fed0 = seq.fed;
             d.rows = n;
             d.history = seq.history;
             @memcpy(d.ids[0..n], ids);
-            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits() };
+            const taps: ?batch.TapCapture = if (o.df) |df| (if (d.dflash2_only) .{ .mixed = d.df.vtaps.ptr, .row0 = 0, .layers = df.cfg.tapList() } else null) else null;
+            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .taps = taps, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits() };
             try verifyTail(o, seq, d, ids, hooks, keeps);
             d.open = keeps;
         }
@@ -349,6 +360,7 @@ pub fn Ops(comptime Tri: type) type {
             defer o.e.gpa.free(wins);
             for (seqs, ds, idss, wins) |seq, d, ids, *w| {
                 const n = ids.len;
+                if (d.rows > 0) try o.absorbVerified(d, d.rows);
                 d.settle(seq);
                 const keeps = try o.lateBefore(seq, d, n);
                 d.fed0 = seq.fed;
@@ -356,7 +368,15 @@ pub fn Ops(comptime Tri: type) type {
                 d.history = seq.history;
                 @memcpy(d.ids[0..n], ids);
                 if (keeps) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
-                w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .logits = d.logits.ptr };
+                w.* = .{
+                    .seq = seq,
+                    .ids = ids,
+                    .keep = if (keeps) &d.keep else null,
+                    .streams = d.streams.ptr,
+                    .logits = d.logits.ptr,
+                    .taps = if (d.dflash2_only) d.df.vtaps.ptr else 0,
+                    .tap_layers = if (o.df) |df| (if (d.dflash2_only) df.cfg.tapList() else &.{}) else &.{},
+                };
             }
             try o.e.windows(Tri, o.tri, wins, out);
             var row0: usize = 0;
@@ -420,6 +440,7 @@ pub fn Ops(comptime Tri: type) type {
             if (o.main) |m| return m.rollback(m.ptr, seq, d, keep);
             o.e.round_graph.clear();
             if (keep == 0 or keep > d.rows) return error.CannotRewind;
+            try o.absorbVerified(d, keep);
             if (keep == d.rows) return d.settle(seq);
             if (!d.open) return error.CannotRewind;
             const e = o.e;

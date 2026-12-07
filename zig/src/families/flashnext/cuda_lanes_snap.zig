@@ -23,7 +23,7 @@ pub fn Snaps(comptime Cuda: type) type {
         pub fn cut(self: *Cuda, s: *lanes.Stream, l: anytype, ids: []const u32, at: usize, stop0: usize, marks: *[parts.max_marks]parts.Mark) struct { stop: usize, kept: usize } {
             var n: usize = 0;
             const forms = self.engine.batch_k.forms; // TF_FLASHNEXT_KEEP_INPASS and _GDN_FUSED as the load read them
-            const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused;
+            const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and self.dflash2 == null and forms.gdn_fused;
             for (s.reuse.marks) |m| if (m > at and m < stop0) {
                 if (inpass and n < parts.max_marks) {
                     if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), l.seq.heads, l.seq.kv, if (l.draft) |*d| d.kv else null)) |p| {
@@ -58,8 +58,10 @@ pub fn Snaps(comptime Cuda: type) type {
         }
 
         pub fn bytes(ptr: *anyopaque, at: u32) u64 {
+            const own = of(ptr);
+            if (own.dflash2) |df| return snap.bytesKv(at, own.engine.heads, own.engine.kv, null) + df.ringBytes();
             // a state is sized by the larger head cache a stream may hold (bf16, cuda_mtp_draft.zig headFormat)
-            return snap.bytesKv(at, of(ptr).engine.heads, of(ptr).engine.kv, if (of(ptr).head != null) .bf16 else null);
+            return snap.bytesKv(at, own.engine.heads, own.engine.kv, if (own.head != null) .bf16 else null);
         }
 
         /// The owner stream's state, its prompt pass standing at `at` (a drafting stream's with the head's rows).

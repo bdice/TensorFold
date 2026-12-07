@@ -5,6 +5,7 @@ const cuda = @import("cuda");
 const prompt = @import("cuda_prompt.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const Draft = @import("cuda_mtp_draft.zig").Draft;
+const dflash2 = @import("cuda_dflash2.zig");
 const pages = @import("cuda_pages.zig");
 const sizes = @import("cuda_seq_bytes.zig");
 const Heads = @import("cuda_heads.zig").Heads;
@@ -59,6 +60,9 @@ pub const Snap = struct {
     kv: Kv = .bf16,
     /// The format of the head's rows when it holds them (cuda_mtp_draft.zig headFormat).
     head_kv: Kv = .bf16,
+    /// Optional DFlash2 sliding-window KV ring copy and cursor.
+    df_ring: ?cuda.DeviceBuffer = null,
+    df_cur: dflash2.Cursor = .{},
 };
 
 /// Where a kept state's pieces sit in its buffer (move's order) for a pass's marks (Hooks.marks): whole heads only.
@@ -191,14 +195,21 @@ const Copy = struct {
 /// A copy of `seq` (and of the head's cache, with `d`) as it stands after `seq.fed` tokens.
 pub fn save(gpa: std.mem.Allocator, driver: *const cuda.Driver, stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft) !*Snap {
     const at = seq.fed;
-    if (d) |h| if (h.len != at or h.drafted != 0) return error.NotAtMark;
+    const mtp_d: ?*Draft = if (d) |h| (if (h.dflash2_only) null else h) else null;
+    if (mtp_d) |h| if (h.len != at or h.drafted != 0) return error.NotAtMark;
     const snap = try gpa.create(Snap);
     errdefer gpa.destroy(snap);
-    const head_kv: ?Kv = if (d) |h| h.kv else null;
-    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesKv(at, seq.heads, seq.kv, head_kv)), .at = at, .history = seq.history, .head = d != null, .heads = seq.heads, .kv = seq.kv, .head_kv = head_kv orelse .bf16 };
+    const head_kv: ?Kv = if (mtp_d) |h| h.kv else null;
+    snap.* = .{ .buf = try cuda.DeviceBuffer.alloc(driver, bytesKv(at, seq.heads, seq.kv, head_kv)), .at = at, .history = seq.history, .head = mtp_d != null, .heads = seq.heads, .kv = seq.kv, .head_kv = head_kv orelse .bf16 };
     errdefer snap.buf.free();
+    errdefer if (snap.df_ring) |*b| b.free();
     errdefer cuda.completion.drain(driver, stream, "a failed snapshot save did not drain");
-    try move(stream, seq, d, snap.buf.ptr, at, .save);
+    try move(stream, seq, mtp_d, snap.buf.ptr, at, .save);
+    if (d) |h| if (h.dflash2_only and h.df.ring.len > 0) {
+        snap.df_ring = try cuda.DeviceBuffer.alloc(driver, h.df.ring.len);
+        try stream.d.check(stream.d.api.cuMemcpyDtoDAsync_v2(snap.df_ring.?.ptr, h.df.ring.ptr, h.df.ring.len, stream.handle), "cuMemcpyDtoDAsync");
+        snap.df_cur = h.df.cur;
+    };
     try stream.synchronize();
     return snap;
 }
@@ -224,20 +235,31 @@ pub fn restore(stream: cuda.Stream, seq: *prompt.Seq, d: ?*Draft, snap: *const S
     if (snap.at > seq.cap) return error.SequenceTooShort;
     if (!snap.heads.eql(seq.heads)) return error.SnapShape;
     if (snap.kv != seq.kv) return error.KvFormat;
-    if (d) |h| if (!snap.head or snap.at > h.cap or h.kv != snap.head_kv) return error.NoHeadState;
+    const mtp_d: ?*Draft = if (d) |h| (if (h.dflash2_only) null else h) else null;
+    if (mtp_d) |h| if (!snap.head or snap.at > h.cap or h.kv != snap.head_kv) return error.NoHeadState;
+    if (d) |h| if (h.dflash2_only) {
+        const ring = snap.df_ring orelse return error.NoHeadState;
+        if (ring.len != h.df.ring.len) return error.NoHeadState;
+    };
     // a state with the head's rows serves a stream without drafts too: those rows stay in the buffer
-    try move(stream, seq, d, snap.buf.ptr, snap.at, .restore);
+    try move(stream, seq, mtp_d, snap.buf.ptr, snap.at, .restore);
+    if (d) |h| if (h.dflash2_only) {
+        const ring = snap.df_ring.?;
+        try stream.d.check(stream.d.api.cuMemcpyDtoDAsync_v2(h.df.ring.ptr, ring.ptr, ring.len, stream.handle), "cuMemcpyDtoDAsync");
+    };
     try stream.synchronize();
     seq.history = snap.history;
     seq.fed = snap.at;
     if (d) |h| {
         h.reset();
         h.len = snap.at;
+        if (h.dflash2_only) h.df.cur = snap.df_cur;
     }
 }
 
 pub fn drop(gpa: std.mem.Allocator, stream: cuda.Stream, snap: *Snap) void {
     cuda.completion.drain(stream.d, stream, "a snapshot drop did not drain");
+    if (snap.df_ring) |*b| b.free();
     snap.buf.free();
     gpa.destroy(snap);
 }

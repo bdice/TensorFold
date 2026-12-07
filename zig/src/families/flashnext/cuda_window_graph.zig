@@ -135,6 +135,10 @@ pub const Key = struct {
             const tv = tail.values();
             h.values(&tv);
         }
+        if (hooks.taps) |tp| {
+            h.fixed(1);
+            h.values(&[_]u64{ tp.mixed, tp.layers.len });
+        }
         return .{ .rows = @intCast(rows), .shape = h.shape.final(), .moving = h.moving.final() };
     }
 };
@@ -170,7 +174,7 @@ pub const SharedKey = struct {
         for (lanes) |l| {
             h.fixed(l.rows);
             h.geometry(.at(l.pos + l.rows, l.seq.cap));
-            h.values(&[_]u64{ l.seq.gen, pieces(l.seq), l.seq.cap, l.streams, l.logits });
+            h.values(&[_]u64{ l.seq.gen, pieces(l.seq), l.seq.cap, l.streams, l.logits, l.taps });
             h.keep(l.keep);
             rows += l.rows;
         }

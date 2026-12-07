@@ -6,6 +6,7 @@ const prompt = @import("cuda_prompt.zig");
 const weights = @import("cuda_prompt_wt.zig");
 const mtp = @import("cuda_mtp.zig");
 const mtp_ops = @import("cuda_mtp_ops.zig");
+const dflash2 = @import("cuda_dflash2.zig");
 const lanes_draft = @import("cuda_lanes_draft.zig");
 const snap = @import("cuda_snap.zig");
 const ranks = @import("cuda_rank_engine.zig");
@@ -25,6 +26,7 @@ pub const captured_head_entries = [_][]const u8{ "_rmsnorm", "_add_streams" };
 pub fn Namespace(comptime Tri: type) type {
     return struct {
         pub const model_type = "qwen4_exp";
+        pub const takes_drafter = true;
         pub const formats: []const []const u8 = &.{ "mlx-q4g32", "modelopt-mixed", "tfq3" };
         // the model's window: past 2,048 keys the block indexer picks each row's 512 best blocks of 4 (cuda_batch.zig)
         pub const default_context: i64 = @intCast(prompt.max_tokens);
@@ -65,7 +67,7 @@ pub fn Namespace(comptime Tri: type) type {
             const window = @min(self.context + mtp.max_rows, prompt.max_tokens);
             return mtp.headFormat(self.engine.kv, cap, window, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
         }
-        pub const Options = struct { vision: ?@import("cuda_images.zig").Limits = null, context: usize, drafts: bool, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false, kv8: bool = false };
+        pub const Options = struct { vision: ?@import("cuda_images.zig").Limits = null, context: usize, drafts: bool, drafter: ?[]const u8 = null, drafter_bits: u8 = 0, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false, kv8: bool = false };
         /// Living Weights' learner (--slide): lessons put neurons in each layer's pocket beside its shared expert.
         pub const slide = slide_mod.Slide(Tri);
         /// The first file a lesson would rewrite through a link, or null: a teaching copy may hard-link the others.
@@ -99,6 +101,8 @@ pub fn Namespace(comptime Tri: type) type {
             follow: ?*const fn (*anyopaque) anyerror!void = null,
             /// TF_FLASHNEXT_KV_PAGES: the streams beside the first take pages of one pool (null: their own caches).
             layout: ?@import("core").kv_pool.Layout = null,
+            /// Set when --drafter loads DFlash2 directly inside Flash Next.
+            draft_kind: ?[]const u8 = null,
         };
         /// Device bytes of the checkpoint: the n-gram tables stay mapped, the MTP head counts; 0 if unread.
         pub fn deviceWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) u64 {
@@ -164,6 +168,7 @@ pub fn Namespace(comptime Tri: type) type {
             vision: ?*@import("cuda_images.zig").Vision = null,
             ranks: ?*ranks.Session = null,
             head: ?*mtp.Head = null,
+            dflash2: ?*dflash2.Drafter = null,
             depth: usize = mtp.default_depth,
             depth_greedy: usize = mtp.default_depth_greedy,
             confidence: f64 = mtp.default_confidence,
@@ -186,7 +191,7 @@ pub fn Namespace(comptime Tri: type) type {
             }
 
             pub fn ops(self: *Cuda) Ops {
-                return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .main = if (self.ranks != null) .{
+                return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .df = self.dflash2, .main = if (self.ranks != null) .{
                     .ptr = self,
                     .forward = mainForward,
                     .verify = mainVerify,
@@ -227,11 +232,34 @@ pub fn Namespace(comptime Tri: type) type {
                     .first_masked = firstMaskedFn,
                 };
                 const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
-                return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
+                const prop_head = if (self.head) |h| (if (h.draw_only) null else &h.service) else null;
+                return .{ .ptr = self, .warm_images = false, .proposal_head = prop_head, .first_before_draft = mtp.firstEarly(), .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
             }
 
             /// With the head: chains of up to 16 rows cut by its confidence, copies of up to the served window.
             pub fn facts(self: *const Cuda) lanes.Model {
+                if (self.dflash2) |df| {
+                    const max_d: u32 = @intCast(df.cfg.block - 1);
+                    return .{
+                        .exact_width = @intCast(mtp.window()),
+                        .first_copy_rows = mtp.max_chain + 1,
+                        .gpu_tokens = false,
+                        .mtp = true,
+                        .speculate = true,
+                        .speculate_early = false,
+                        .drafts = max_d,
+                        .draft_probabilities = true,
+                        .streams_exact = true,
+                        .hidden_rows = true,
+                        .batch_rows = mtp.round_rows,
+                        .max_streams = round_streams,
+                        .draft_streams = false,
+                        .fixed_draft_block = true,
+                        .allocate_shared_drafts = true,
+                        .granted_depth = true,
+                        .draft_slack = max_d,
+                    };
+                }
                 const drafting = self.head != null;
                 return .{
                     .exact_width = if (drafting) @intCast(mtp.window()) else 2,
@@ -309,10 +337,14 @@ pub fn Namespace(comptime Tri: type) type {
                     dropLane(self, l);
                     self.lanes.removeByPtr(gop.key_ptr);
                 }
-                if (drafting and from != .pool and l.part_seq != null) {
-                    l.part_draft = try Parts.take(&self.parts.drafts, self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, self.engine.chunk, self.engine.heads));
-                    l.draft = try mtp.Draft.initPartsKv(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?, headKv(self, cap));
-                } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.initKv(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, headKv(self, cap));
+                if (drafting) {
+                    if (self.dflash2) |df| {
+                        l.draft = try mtp.Draft.initDFlash2(self.gpa, self.engine.driver, self.stream, cap, self.engine.heads, df.cfg);
+                    } else if (from != .pool and l.part_seq != null) {
+                        l.part_draft = try Parts.take(&self.parts.drafts, self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, self.engine.chunk, self.engine.heads));
+                        l.draft = try mtp.Draft.initPartsKv(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, l.part_draft.?, headKv(self, cap));
+                    } else l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.initKv(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads, headKv(self, cap));
+                }
                 if (l.draft) |*d| d.label = s.id;
                 s.cached = 0;
                 // one rank restores first so a kept state's images skip the tower; ranks send every image's rows unfed
@@ -341,7 +373,20 @@ pub fn Namespace(comptime Tri: type) type {
                 const last = cut.stop == ids.len;
                 self.engine.ngram.warmAhead(ids, cut.stop, @min(ids.len, cut.stop + rows));
                 if (l.draft) |*d| {
-                    try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
+                    if (self.dflash2) |df| {
+                        var next_need: usize = ids.len;
+                        for (s.reuse.marks) |m| if (m >= cut.stop and m < next_need) {
+                            next_need = m;
+                        };
+                        const skip_below = next_need -| df.ring;
+                        const n_rows = cut.stop - at;
+                        const tap_lo = dflash2.Cursor.firstRow(at, n_rows, skip_below, df.ring);
+                        const taps: ?prompt.batch.TapCapture = if (tap_lo < n_rows) .{ .mixed = df.taps.ptr, .row0 = tap_lo, .layers = df.cfg.tapList() } else null;
+                        try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .taps = taps });
+                        try df.absorb(&self.engine.batch_k, self.stream, &d.df, df.taps.ptr, tap_lo, at, n_rows, skip_below);
+                    } else {
+                        try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
+                    }
                 } else if (self.ranks) |r| {
                     try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true });
                 } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks });
@@ -374,6 +419,7 @@ pub fn Namespace(comptime Tri: type) type {
             own.parts.deinit(own.gpa);
             own.engine.round_graph.clear();
             own.logits.free();
+            if (own.dflash2) |df| df.deinit();
             if (own.head) |h| h.deinit();
             if (own.vision) |v| v.deinit();
             if (own.ranks) |r| r.deinit();
@@ -516,7 +562,7 @@ pub fn Namespace(comptime Tri: type) type {
             const rule = lanes_draft.rule(self, requests.len);
             // a shared round's chains: their heads in one pass a step (the drafts each would get alone)
             var batched: [mtp_ops.max_lanes]bool = @splat(false);
-            if (lanes_draft.batchHeads() and requests.len > 1 and requests.len <= mtp_ops.max_lanes) try lanes_draft.batched(self, requests, &batched);
+            if (self.dflash2 == null and lanes_draft.batchHeads() and requests.len > 1 and requests.len <= mtp_ops.max_lanes) try lanes_draft.batched(self, requests, &batched);
             for (requests, 0..) |r, ri| {
                 if (ri < batched.len and batched[ri]) continue;
                 if (r.lanes != null) return error.TreesNotBuilt;
@@ -527,6 +573,16 @@ pub fn Namespace(comptime Tri: type) type {
                     if (d.open) try self.ops().rollback(&l.seq, d, d.rows);
                 }
                 if (r.position != l.seq.fed + 1) return error.PositionMismatch;
+                if (self.dflash2) |df| {
+                    const count = @min(@min(r.depth, df.cfg.block - 1), l.seq.cap - l.seq.fed - 1);
+                    const anchor = if (r.rows) |path| blk: {
+                        for (path, 0..) |row, i| if (row != i) return error.TreesNotBuilt;
+                        if (r.follow.len < path.len) return error.PositionMismatch;
+                        break :blk r.follow[path.len - 1];
+                    } else self.value(r.first orelse return error.NoFirstToken);
+                    try df.propose(self.engine, self.stream, &d.df, anchor, l.seq.fed, count, self.confidence, &l.chain);
+                    continue;
+                }
                 // the window's rows past the cache's room cannot run: fewer drafts there
                 const count = @min(@min(r.depth, mtp.depthFor(r.stream.sampling, self.depth, rule.greedy)), l.seq.cap - l.seq.fed - 1);
                 if (r.rows) |path| {
@@ -577,6 +633,7 @@ pub fn Namespace(comptime Tri: type) type {
             _ = @import("cuda_lanes_admission_test.zig").Cases(Cuda, Cuda.open, dropLane);
             _ = @import("cuda_score.zig").CapabilityCases(Cuda);
             _ = @import("cuda_lanes_vision_test.zig").Cases(@This());
+            _ = @import("cuda_dflash2.zig");
         }
 
         test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO or TF_FLASHNEXT_LOAD_THREADS is refused at load before the loader takes a stream, a module or a buffer" {

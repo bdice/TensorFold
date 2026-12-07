@@ -61,6 +61,7 @@ fn run(comptime Cuda: type, comptime open: anytype, comptime drop: anytype, draf
     self.stream = stream;
     self.ranks = null;
     self.head = if (drafting) &head else null;
+    self.dflash2 = null;
     self.vision = &v;
     self.lanes = .empty;
     self.parts = .{};
@@ -151,6 +152,7 @@ fn release(comptime Cuda: type, comptime open: anytype) !void {
     self.stream = stream;
     self.ranks = null;
     self.head = null;
+    self.dflash2 = null;
     self.vision = null;
     self.lanes = .empty;
     self.parts = .{};

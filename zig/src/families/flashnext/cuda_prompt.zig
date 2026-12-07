@@ -137,6 +137,8 @@ pub const Engine = struct {
     widths: @import("cuda_widths.zig").Widths = @import("cuda_widths.zig").default,
     /// The attention caches' format of every sequence this engine makes (--kv-cache); set before the first newSeq.
     kv: kv_format.Kv = .bf16,
+    /// Opt-in Phase 1 DFlash2 target-tap dumper (TF_FLASHNEXT_DFLASH2_DUMP_DIR); null when inactive.
+    dflash2_dump: ?@import("cuda_dflash2_dump.zig").Dumper = null,
     pub fn init(gpa: std.mem.Allocator, io: std.Io, driver: *cuda.Driver, stream: *cuda.Stream, model_dir: []const u8) !*Engine {
         return initRank(gpa, io, driver, stream, model_dir, 1, 0);
     }
@@ -161,6 +163,7 @@ pub const Engine = struct {
         e.round_graph = .{};
         e.graphs = .{};
         e.kv = .bf16;
+        e.dflash2_dump = if (@import("cuda_dflash2_dump.zig").dumpDir()) |dir| @import("cuda_dflash2_dump.zig").Dumper.init(dir) else null;
         errdefer for (e.layers[0..e.n_layers]) |*l| l.free(gpa);
         e.model_dir = try gpa.dupe(u8, model_dir);
         errdefer gpa.free(e.model_dir);
@@ -246,6 +249,7 @@ pub const Engine = struct {
     pub fn deinit(e: *Engine) void {
         e.round_graph.clear();
         e.graphs.clear(e.gpa);
+        if (e.dflash2_dump) |*d| d.deinit(e.gpa, e.io);
         e.pockets.deinit();
         if (e.batch_s) |*bs| bs.free(e.gpa);
         if (e.scores) |*b| b.free();
@@ -428,16 +432,34 @@ pub const Engine = struct {
             .seq = seq.view(scores),
             .hooks = hooks,
         };
-        if (try @import("cuda_prompt_windows.zig").forwardGraph(e, Tri, &p, seq, ids, hooks)) return;
+        const dump_active = e.dflash2_dump != null and hooks.keep == null and hooks.taps == null and e.collective == null;
+        const logit_dump_path = if (hooks.prompt and hooks.keep == null and e.collective == null and ids.len <= s.cap) @import("cuda_dflash2_dump.zig").logitDumpPath() else null;
+        var logit_dev: ?cuda.DeviceBuffer = if (logit_dump_path != null) try cuda.DeviceBuffer.alloc(e.driver, ids.len * vocab * 2) else null;
+        defer if (logit_dev) |*b| b.free();
+        if (!dump_active and logit_dump_path == null and try @import("cuda_prompt_windows.zig").forwardGraph(e, Tri, &p, seq, ids, hooks)) return;
         if (hooks.tail) |t| try t.first(e.stream.*);
         var at: usize = 0;
         while (at < ids.len) {
             const n = @min(s.cap, ids.len - at);
             const last = at + n == ids.len;
             e.ngram.warmAhead(ids, at + n, @min(ids.len, at + n + s.cap));
-            p.hooks.logits = if (last) hooks.logits else .none;
+            if (logit_dev) |ld| {
+                p.hooks.logits = .all;
+                p.hooks.logits_out = ld.ptr;
+            } else {
+                p.hooks.logits = if (last) hooks.logits else .none;
+            }
             p.hooks.streams = if (hooks.streams != 0) hooks.streams + at * wide * 2 else 0;
+            if (dump_active) p.hooks.taps = try e.dflash2_dump.?.prepare(e.gpa, e.driver, n);
             try p.chunk(ids[at..][0..n], seq.fed + at, if (last and hooks.logits != .none and hooks.host_logits) seq.logits else null);
+            if (logit_dump_path) |lp| {
+                try e.complete();
+                try @import("cuda_dflash2_dump.zig").writeLogitDump(e.gpa, e.io, lp, &logit_dev.?, ids[at..][0..n]);
+            }
+            if (dump_active) {
+                try e.complete();
+                try e.dflash2_dump.?.flush(e.io, seq.fed + at, ids[at..][0..n]);
+            }
             at += n;
         }
         if (hooks.tail) |t| try t.last(e.stream.*, s.ple_nrow);
@@ -486,12 +508,15 @@ pub const Engine = struct {
         const has_media = for (seqs) |q| {
             if (q.media != null) break true;
         } else false;
+        const dump_round = e.dflash2_dump != null and seqs.len == 1 and e.collective == null;
+        if (dump_round) p.hooks.taps = try e.dflash2_dump.?.prepare(e.gpa, e.driver, 1);
         if (e.collective != null and round_graph.enabled() and !has_media and e.layers[0].dense_cut == null) {
             const key = try round_graph.Key.init(seqs, s.ids, scores, out);
             e.collective.?.round_graph = &e.round_graph;
             try e.round_graph.run(key, &p, ids);
         } else try p.chunk(ids, 0, null);
         try e.complete();
+        if (dump_round) try e.dflash2_dump.?.flush(e.io, seqs[0].fed, ids[0..1]);
         const d = e.stream.d;
         for (seqs, 0..) |q, r| {
             try cuda.memory.download(d, out + r * vocab * 2, std.mem.sliceAsBytes(q.logits)[0 .. vocab * 2]);
@@ -604,6 +629,7 @@ pub const chunkRows = chunks.chunkRows;
 
 test {
     _ = @import("cuda_sequence_completion_test.zig");
+    _ = @import("cuda_dflash2_dump.zig");
     _ = chunks;
     _ = sizes;
     _ = kv_format;

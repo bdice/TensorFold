@@ -3,6 +3,8 @@ const std = @import("std");
 const cuda = @import("cuda");
 const prompt = @import("cuda_prompt.zig");
 const mtp = @import("cuda_mtp.zig");
+const dflash2 = @import("cuda_dflash2.zig");
+const wt = @import("cuda_prompt_wt.zig");
 const ranks = @import("cuda_rank_engine.zig");
 const config = @import("cuda_config.zig");
 const Glue = @import("cuda_glue.zig").Glue;
@@ -92,8 +94,13 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     errdefer if (own.vision) |v| v.deinit();
     // the pass's scratch for a full chunk, once for the engine (every prompt, window, round and head pass)
     _ = try own.engine.reserve(@max(@min(o.context, own.engine.chunk), if (o.slide) @as(usize, @import("cuda_train.zig").pack_rows) else 0));
-    // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and -0.4)
-    if (o.drafts and (o.tp == 1 or o.rank == 0)) {
+    // the MTP head or external DFlash2 drafter unless --no-drafts
+    if (o.drafts and o.drafter != null) {
+        if (o.tp != 1 or captured != null or page_tokens > 0 or o.slide) return error.UnsupportedOption;
+        own.dflash2 = try dflash2.Drafter.load(gpa, io, driver, o.drafter.?, wt.dims, e.n_layers, wt.vocab, o.drafter_bits);
+        own.head = try mtp.Head.initDrawOnly(gpa, driver);
+        own.confidence = try @import("sys").environment.read(f64, "TF_FLASHNEXT_CONFIDENCE", -0.25);
+    } else if (o.drafts and (o.tp == 1 or o.rank == 0)) {
         own.head = try mtp.Head.init(gpa, io, driver, &own.stream, dir, e.widths);
         const drafts = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DRAFTS", mtp.default_depth);
         own.depth = @max(1, @min(mtp.max_chain, drafts));
@@ -101,10 +108,11 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         own.depth_greedy = @max(1, @min(mtp.max_chain, greedy));
         own.confidence = try @import("sys").environment.read(f64, "TF_FLASHNEXT_CONFIDENCE", mtp.default_confidence);
     }
+    errdefer if (own.dflash2) |df| df.deinit();
     errdefer if (own.head) |h| h.deinit();
     // TF_FLASHNEXT_WINDOW_CHECK=1: the boot self-check measures the copied rows against their one-token steps
     const check = try @import("sys").environment.read(bool, "TF_FLASHNEXT_WINDOW_CHECK", false);
-    const runs = check and own.head != null and o.drafts and o.tp == 1;
+    const runs = check and own.head != null and own.dflash2 == null and o.drafts and o.tp == 1;
     mtp.sizeWindow(runs); // every window buffer from here on, the check's first: the shipped rows unless it runs
     var proved: ?usize = null;
     if (runs) {
@@ -129,7 +137,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     const kv = own.engine.kv;
     const own_seq_bytes = if (kv == .fp8) prompt.seqBytesFor(kv, window, own.engine.heads) else try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), own.engine.heads);
     var stream_bytes = own_seq_bytes;
-    if (own.head) |h| {
+    if (own.dflash2) |df| {
+        stream_bytes += mtp.Draft.bytesDFlash2(own.engine.heads, df.cfg);
+    } else if (own.head) |h| {
         stream_bytes += mtp.Draft.bytesKv(window, h.ids.len, own.engine.chunk, own.engine.heads, kv);
     } else if (o.drafts and o.tp == 2) stream_bytes += mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads);
     if (o.vision) |v| stream_bytes += visionStreamBytes(v, o.context);
@@ -143,9 +153,10 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     // the weights are in: the n-gram table into the page cache behind them, so the first prompt finds its rows in RAM
     own.engine.ngram.warm();
     var facts = own.facts();
-    if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = .bf16, .scope = .stream_limit };
+    if (own.head != null and own.dflash2 == null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = .bf16, .scope = .stream_limit };
     return .{
         .layout = own.kv.layout,
+        .draft_kind = if (own.dflash2 != null) "DFlash2" else null,
         .vision = own.vision,
         .backend = own.backend(),
         .facts = facts,

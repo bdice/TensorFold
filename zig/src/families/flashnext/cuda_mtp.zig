@@ -269,6 +269,7 @@ pub fn drawPick(gpa: std.mem.Allocator, row: []const u16, ids: []const u32, lse:
 
 pub const Head = struct {
     gpa: std.mem.Allocator,
+    draw_only: bool = false,
     norm_e: cuda.DeviceBuffer, // [D] fp32
     norm_h: cuda.DeviceBuffer, // [S D] fp32
     fc_e: Q4,
@@ -301,6 +302,7 @@ pub const Head = struct {
         const h = try gpa.create(Head);
         errdefer gpa.destroy(h);
         h.gpa = gpa;
+        h.draw_only = false;
         var store = try wt.Store.open(gpa, io, dir);
         defer store.deinit();
         try store.detectNorms();
@@ -359,6 +361,30 @@ pub const Head = struct {
         return h;
     }
 
+    /// Lightweight Head holding only the row-reduction / top-k draw kernels (for DFlash2 verify draws without MTP weights).
+    pub fn initDrawOnly(gpa: std.mem.Allocator, driver: *cuda.Driver) !*Head {
+        const batch_on = try @import("cuda_draw_batch.zig").enabled();
+        if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+        const h = try gpa.create(Head);
+        errdefer gpa.destroy(h);
+        h.* = undefined;
+        h.gpa = gpa;
+        h.draw_only = true;
+        h.ids = &.{};
+        h.module = try cuda.Module.load(driver, cuda.kernels.flashnext_mtp);
+        errdefer h.module.unload();
+        h.best_fn = try h.module.function("fn_row_best");
+        h.split_fns = .{ try h.module.function("fn_row_best_max"), try h.module.function("fn_row_best_sum") };
+        const zeros = try gpa.alloc(u8, split_bytes);
+        defer gpa.free(zeros);
+        @memset(zeros, 0);
+        h.split = try cuda.DeviceBuffer.fromHost(driver, zeros);
+        errdefer h.split.?.free();
+        h.topk_fn = try h.module.function("fn_row_topk");
+        h.draw_batch = try @import("cuda_draw_batch.zig").Batch.init(gpa, driver, batch_on, 1);
+        return h;
+    }
+
     fn fc(gpa: std.mem.Allocator, driver: *cuda.Driver, store: *wt.Store, buf: []u8, name: []const u8) !Q4 {
         _ = buf;
         return @import("cuda_projection_load.zig").load(gpa, driver, store, name, dims, dims);
@@ -368,14 +394,16 @@ pub const Head = struct {
         h.draw_batch.deinit(h.gpa);
         if (h.split) |*b| b.free();
         h.module.unload();
-        h.draft.free();
-        h.artifact.deinit();
-        h.layer.free(h.gpa);
-        h.mixer.free();
-        h.fc_h.free();
-        h.fc_e.free();
-        h.norm_h.free();
-        h.norm_e.free();
+        if (!h.draw_only) {
+            h.draft.free();
+            h.artifact.deinit();
+            h.layer.free(h.gpa);
+            h.mixer.free();
+            h.fc_h.free();
+            h.fc_e.free();
+            h.norm_h.free();
+            h.norm_e.free();
+        }
         h.gpa.destroy(h);
     }
 
